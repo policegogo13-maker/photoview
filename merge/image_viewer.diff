@@ -1,0 +1,858 @@
+--- a/image_viewer.py
++++ b/image_viewer.py
+@@ -29,6 +29,10 @@
+ import icons
+ import upscale
+ import winassoc
++try:
++    import updater          # GitHub 에서 새 버전 받기
++except Exception:
++    updater = None
+ from collections import OrderedDict
+ 
+ Image.MAX_IMAGE_PIXELS = None
+@@ -387,6 +391,8 @@
+         self._grid_cells = []
+         self._grid_tk = {}
+         self._gthumb = OrderedDict()       # 경로 → 모아보기용 썸네일 (PIL)
++        self._grid_dirs = (None, [])       # (폴더, 그 안의 하위 폴더 목록) — 모아보기 폴더 칸
++        self.grid_dir_sel = None           # 모아보기에서 고른 하위 폴더 번호
+         self._grid_want = []
+         self._grid_event = threading.Event()
+         self._grid_ready = False
+@@ -416,6 +422,8 @@
+         except Exception:
+             pass
+         self.root.after(50, self._poll_thumbs)
++        if updater and self.cfg.get("auto_update", True):
++            self.root.after(4000, lambda: self.check_update(silent=True))
+         self.root.protocol("WM_DELETE_WINDOW", self.quit)
+         if start:
+             self.root.after(100, lambda: self.open_path(start))
+@@ -511,6 +519,7 @@
+ 
+         # 왼쪽 폴더 트리 (사진 더블클릭으로 열고 닫기)
+         self._build_tree()
++        self._build_addr()
+         self._relayout()
+ 
+     # ---------- 아이콘 ----------
+@@ -640,6 +649,13 @@
+ 
+         m = mk()
+         A(m, "단축키 안내", self.help_dialog, "F1", "help")
++        m.add_separator()
++        A(m, "업데이트 확인", lambda: self.check_update(silent=False))
++        self.auto_update_var = tk.BooleanVar(value=self.cfg.get("auto_update", True))
++        m.add_checkbutton(label="자동 업데이트 (시작할 때 확인)", variable=self.auto_update_var,
++                          command=lambda: self.cfg.__setitem__("auto_update", self.auto_update_var.get()))
++        ver = updater.local_version() if updater else 0
++        m.add_command(label=f"포토뷰 버전 {ver}", state="disabled")
+         mb.add_cascade(label="도움말", menu=m)
+         self.root.config(menu=mb)
+         self.menubar = mb
+@@ -781,7 +797,7 @@
+         for b in self.tool_buttons.values():
+             b.set_enabled(st.get(b.need, True))
+         self.tool_buttons["crop"].set_active(self.crop_mode and self.sel_purpose == "crop")
+-        self.tool_buttons["decorate"].set_active(self.crop_mode and self.sel_purpose != "crop")
++        self.tool_buttons["decorate"].set_active(self.crop_mode and self.sel_purpose in ("mosaic", "blur"))
+         self.tool_buttons["slides"].set_active(bool(self.slideshow_job))
+         for n in (1, 2, 4):
+             self.tool_buttons[f"view{n}"].set_active(self.view_n == n)
+@@ -798,17 +814,20 @@
+         b("<Right>", lambda e: self.next()); b("<Next>", lambda e: self.next())
+         b("<space>", lambda e: self.next())
+         b("<Left>", lambda e: self.prev()); b("<Prior>", lambda e: self.prev())
+-        b("<BackSpace>", lambda e: self.prev())
++        b("<BackSpace>", lambda e: self.go_up() if self.show_tree else self.prev())
+         b("<Up>", lambda e: self.show_tree and self._grid_move(-self._grid_cols))
+         b("<Down>", lambda e: self.show_tree and self._grid_move(self._grid_cols))
+         b("<Home>", lambda e: self.goto(0)); b("<End>", lambda e: self.goto(len(self.files) - 1))
+         b("<Control-o>", lambda e: self.open_dialog())
++        b("<Control-l>", lambda e: self._addr_focus())
++        b("<Alt-d>", lambda e: self._addr_focus())
+         b("<Control-O>", lambda e: self.open_folder_dialog())
+         b("<Control-s>", lambda e: self.save())
+         b("<Control-S>", lambda e: self.save_as())
+         b("<Control-z>", lambda e: self.do_undo())
+         b("<Control-y>", lambda e: self.do_redo())
+         b("<Control-c>", lambda e: self.copy_image())
++        b("<Control-a>", lambda e: self.select_all())
+         b("<Control-r>", lambda e: self.resize_dialog())
+         b("<Control-e>", lambda e: self.adjust_dialog())
+         b("<Control-p>", lambda e: self.print_images())
+@@ -973,6 +992,8 @@
+             idx = next(i for i, f in enumerate(files) if os.path.normcase(f) == target)
+         self._rebuild_strip()
+         self.grid_top = 0
++        self._grid_dirs = (None, [])
++        self.grid_dir_sel = None
+         self._tree_reveal(folder)
+         if files:
+             self.load(idx, ask=False)
+@@ -1374,14 +1395,15 @@
+         c = self.canvas
+         cw, ch = c.winfo_width(), c.winfo_height()
+         if not self.crop_rect:
+-            what = {"crop": "자를 영역", "mosaic": "모자이크할 영역", "blur": "흐리게 할 영역"}[self.sel_purpose]
++            what = {"crop": "자를 영역", "mosaic": "모자이크할 영역", "blur": "흐리게 할 영역",
++                    "select": "복사 · 저장할 영역"}[self.sel_purpose]
+             c.create_text(cw // 2, 64, text=f"드래그해서 {what}을 선택하세요 · Enter 적용 · Esc 끝내기",
+                           fill=HILITE, font=("Malgun Gothic", 11, "bold"))
+             return
+         x0, y0, x1, y1 = self.crop_rect
+         a, b = self._img_to_canvas(min(x0, x1), min(y0, y1))
+         d, e = self._img_to_canvas(max(x0, x1), max(y0, y1))
+-        if self.sel_purpose == "crop":
++        if self.sel_purpose in ("crop", "select"):
+             sh = dict(fill="black", stipple="gray50", outline="")
+             c.create_rectangle(0, 0, cw, b, **sh)
+             c.create_rectangle(0, e, cw, ch, **sh)
+@@ -1395,7 +1417,8 @@
+             c.create_line(a, b + (e - b) * t, d, b + (e - b) * t, fill="#ffd36b", dash=(3, 4))
+         w, h = round(abs(x1 - x0)), round(abs(y1 - y0))
+         c.create_text(a + 6, b - 4 if b > 20 else b + 16, anchor="sw" if b > 20 else "nw",
+-                      text=f"{w} × {h}  (Enter 적용)", fill=HILITE, font=("Malgun Gothic", 10, "bold"))
++                      text=(f"원본 {w} × {h}  ·  화면 {round(w * self.zoom)} × {round(h * self.zoom)}"
++                            if self.sel_purpose == "select" else f"{w} × {h}  (Enter 적용)"), fill=HILITE, font=("Malgun Gothic", 10, "bold"))
+ 
+     # ---------- 마우스 ----------
+     def _wheel(self, e):
+@@ -1412,8 +1435,11 @@
+             self.prev() if e.delta > 0 else self.next()
+ 
+     def _double(self, e):
+-        if self.show_tree:  # 모아보기에서 더블클릭 = 그 사진 크게 보기
+-            i = self._grid_at(e.x, e.y)
++        if self.show_tree:  # 모아보기에서 더블클릭 = 폴더 열기 / 그 사진 크게 보기
++            hit = self._grid_hit(e.x, e.y)
++            if hit and hit[0] == "dir":
++                return self._grid_open_dir(hit[1])
++            i = hit[1] if hit else None
+             if i is not None and i != self.index:
+                 self.load(i)
+             if self.img is not None or i is not None:
+@@ -1433,7 +1459,17 @@
+     def _press(self, e):
+         self.canvas.focus_set()
+         if self.show_tree:
+-            i = self._grid_at(e.x, e.y)
++            hit = self._grid_hit(e.x, e.y)
++            if hit and hit[0] == "dir":
++                self.grid_dir_sel = hit[1]
++                self._drag = None
++                self.render()
++                return
++            i = hit[1] if hit else None
++            if i is not None and self.grid_dir_sel is not None:
++                self.grid_dir_sel = None
++                if i == self.index:
++                    self.render()
+             if i is not None and i != self.index:
+                 self.load(i)
+             self._drag = ("out", e.x, e.y, i) if i is not None else None
+@@ -1446,6 +1482,8 @@
+             return
+         if self.img is None:
+             return
++        if not self.crop_mode and e.state & 0x5:  # Ctrl/Shift + 드래그 = 영역 선택 (복사 · 저장)
++            self._start_select()
+         if self.crop_mode:
+             ix, iy = self._canvas_to_img(e.x, e.y)
+             self.crop_rect = [ix, iy, ix, iy]
+@@ -1507,6 +1545,8 @@
+         self._fill_decorate(dm)
+         m.add_cascade(label="꾸미기", menu=dm, image=self.ic_menu["decorate"], compound="left")
+         A(m, "자르기", self.toggle_crop, "C", "crop")
++        A(m, "영역 선택 → 복사 · 저장", lambda: (self._start_select(), self.render()), "Ctrl+드래그", "crop")
++        A(m, "전체 선택", self.select_all, "Ctrl+A", "crop")
+         A(m, "크기 변경...", self.resize_dialog, "Ctrl+R", "resize")
+         A(m, "왼쪽으로 회전", self.rotate_left, "L", "rot_l")
+         A(m, "오른쪽으로 회전", self.rotate_right, "R", "rot_r")
+@@ -1666,6 +1706,8 @@
+     def copy_image(self):
+         if self.img is None:
+             return
++        if self.crop_mode and self.sel_purpose == "select" and self.crop_rect:
++            return self.sel_copy(visible=False)
+         try:
+             copy_to_clipboard(self.img)
+             self.flash("클립보드에 복사했습니다")
+@@ -1698,6 +1740,8 @@
+         x0, y0, x1, y1 = self.crop_rect
+         box = (round(min(x0, x1)), round(min(y0, y1)), round(max(x0, x1)), round(max(y0, y1)))
+         purpose = self.sel_purpose
++        if purpose == "select":  # Enter = 원본 크기로 복사 (선택은 그대로 둔다)
++            return self.sel_copy(visible=False)
+         self.crop_rect = None
+         if purpose == "crop":
+             self.crop_mode = False
+@@ -1708,6 +1752,79 @@
+         else:
+             self.apply_edit(lambda im: extras.blur_area(im, box), "흐리게")
+ 
++    # ---------- 영역 선택 → 복사 · 저장 ----------
++    def _start_select(self):
++        if self.img is None or self.show_tree:
++            return False
++        self._ensure_single()
++        self.sel_purpose = "select"
++        self.crop_mode = True
++        self.crop_rect = None
++        self.canvas.configure(cursor="crosshair")
++        self._selbar_built_for = None
++        return True
++
++    def select_all(self):
++        """Ctrl+A: 사진 전체 선택"""
++        if self.img is None or self.show_tree:
++            return
++        if not (self.crop_mode and self.sel_purpose == "select"):
++            if self.crop_mode:
++                self.crop_mode = False
++            self._start_select()
++        self.crop_rect = [0, 0, self.img.width, self.img.height]
++        self.render()
++        return "break"
++
++    def _sel_image(self, visible):
++        """선택 영역 이미지. visible=True 면 지금 화면에 보이는 크기(배율)로"""
++        if self.img is None:
++            return None
++        if self.crop_mode and self.sel_purpose == "select" and self.crop_rect:
++            x0, y0, x1, y1 = self.crop_rect
++            box = (round(min(x0, x1)), round(min(y0, y1)), round(max(x0, x1)), round(max(y0, y1)))
++        else:
++            box = (0, 0, self.img.width, self.img.height)
++        if box[2] - box[0] < 1 or box[3] - box[1] < 1:
++            return None
++        im = self.img.crop(box)
++        if visible:
++            w = max(1, round(im.width * self.zoom))
++            h = max(1, round(im.height * self.zoom))
++            if (w, h) != im.size:
++                im = im.resize((w, h), Image.LANCZOS)
++        return im
++
++    def sel_copy(self, visible=False):
++        im = self._sel_image(visible)
++        if im is None:
++            return self.flash("먼저 영역을 드래그하거나 Ctrl+A 로 전체를 선택하세요")
++        try:
++            copy_to_clipboard(im)
++        except Exception as ex:
++            return messagebox.showerror(APP_NAME, f"복사 실패: {ex}")
++        kind = "보이는 크기" if visible else "원본 크기"
++        self.flash(f"{kind}로 복사했습니다  ({im.width} × {im.height})", 2500)
++
++    def sel_save(self, visible=False):
++        im = self._sel_image(visible)
++        if im is None:
++            return self.flash("먼저 영역을 드래그하거나 Ctrl+A 로 전체를 선택하세요")
++        base = os.path.splitext(os.path.basename(self.path or "image.png"))[0]
++        suggest = f"{base}_{'화면' if visible else '원본'}_{im.width}x{im.height}.png"
++        types = [("PNG", "*.png"), ("JPEG", "*.jpg"), ("WebP", "*.webp"), ("BMP", "*.bmp"),
++                 ("TIFF", "*.tif"), ("모든 파일", "*.*")]
++        p = filedialog.asksaveasfilename(title=f"선택 영역 저장 ({'보이는' if visible else '원본'} 크기)",
++                                         initialfile=suggest, defaultextension=".png", filetypes=types,
++                                         initialdir=os.path.dirname(self.path) if self.path else None)
++        if not p:
++            return
++        try:
++            self._write(p, img=im)
++        except Exception as ex:
++            return messagebox.showerror(APP_NAME, f"저장 실패: {ex}")
++        self.flash(f"저장했습니다: {os.path.basename(p)}  ({im.width} × {im.height})", 3000)
++
+     def _end_selection(self):
+         self.crop_mode, self.crop_rect = False, None
+         self.canvas.configure(cursor="arrow")
+@@ -1757,7 +1874,8 @@
+             return
+         bar = tk.Frame(self.canvas, bg=PANEL, padx=8, pady=6, highlightthickness=1,
+                        highlightbackground=PANEL2)
+-        title = {"crop": "✂ 자르기", "mosaic": "▦ 모자이크", "blur": "◌ 흐리게"}[self.sel_purpose]
++        title = {"crop": "✂ 자르기", "mosaic": "▦ 모자이크", "blur": "◌ 흐리게",
++                 "select": "⬚ 영역 선택"}[self.sel_purpose]
+         tk.Label(bar, text=title, bg=PANEL, fg=FG, font=("Malgun Gothic", 10, "bold")).pack(side="left", padx=(2, 10))
+ 
+         def chip(text, cmd, on=False, accent=False):
+@@ -1771,14 +1889,28 @@
+                          ("16:9", 16 / 9), ("9:16", 9 / 16)):
+                 chip(t, lambda r=r: self._set_ratio(r), on=(self.crop_ratio == r))
+             tk.Frame(bar, bg=PANEL2, width=2).pack(side="left", fill="y", padx=8)
+-        chip("적용  Enter", self._apply_selection, accent=True)
++        if self.sel_purpose == "select":
++            chip("전체  Ctrl+A", self.select_all)
++            tk.Frame(bar, bg=PANEL2, width=2).pack(side="left", fill="y", padx=6)
++            tk.Label(bar, text="원본 크기", bg=PANEL, fg=FG_DIM, font=("Malgun Gothic", 9)).pack(side="left", padx=(2, 2))
++            chip("복사  Ctrl+C", lambda: self.sel_copy(False), accent=True)
++            chip("저장", lambda: self.sel_save(False), accent=True)
++            tk.Frame(bar, bg=PANEL2, width=2).pack(side="left", fill="y", padx=6)
++            tk.Label(bar, text="보이는 크기", bg=PANEL, fg=FG_DIM, font=("Malgun Gothic", 9)).pack(side="left", padx=(2, 2))
++            chip("복사", lambda: self.sel_copy(True))
++            chip("저장", lambda: self.sel_save(True))
++            tk.Frame(bar, bg=PANEL2, width=2).pack(side="left", fill="y", padx=6)
++        else:
++            chip("적용  Enter", self._apply_selection, accent=True)
+         chip("끝내기  Esc", self._end_selection)
+         bar.place(relx=0.5, y=10, anchor="n")
+         self._selbar = bar
+ 
+     def _on_return(self, e):
+-        if self.show_tree:  # 모아보기: 고른 사진 크게
+-            if self.img is not None:
++        if self.show_tree:  # 모아보기: 고른 폴더 열기 / 고른 사진 크게
++            if self.grid_dir_sel is not None:
++                self._grid_open_dir(self.grid_dir_sel)
++            elif self.img is not None:
+                 self.toggle_tree()
+         elif self.crop_mode:
+             self._apply_selection()
+@@ -2115,9 +2247,9 @@
+         self._center(d)
+ 
+     # ---------- 저장 ----------
+-    def _write(self, path, fmt=None):
++    def _write(self, path, fmt=None, img=None):
+         ext = os.path.splitext(path)[1].lower()
+-        img = self.img
++        img = self.img if img is None else img
+         kw = {}
+         fmt = {".jpg": "JPEG", ".jpeg": "JPEG", ".jpe": "JPEG", ".jfif": "JPEG", ".png": "PNG",
+                ".bmp": "BMP", ".gif": "GIF", ".tif": "TIFF", ".tiff": "TIFF", ".webp": "WEBP",
+@@ -2285,6 +2417,63 @@
+         d.bind("<Return>", lambda e: d.destroy())
+         self._center(d)
+ 
++    # ---------- 자동 업데이트 ----------
++    def check_update(self, silent=True):
++        if updater is None:
++            if not silent:
++                messagebox.showinfo(APP_NAME, "업데이트 기능을 쓸 수 없습니다 (updater.py 없음).")
++            return
++        if getattr(self, "_updating", False):
++            return
++        self._updating = True
++        if not silent:
++            self.flash("업데이트 확인 중...", 3000)
++
++        def work():
++            res, err = None, None
++            try:
++                m = updater.check()
++                if m:
++                    res = updater.install(m)
++            except Exception as ex:
++                err = ex
++            self.root.after(0, lambda: self._update_done(res, err, silent))
++        threading.Thread(target=work, daemon=True).start()
++
++    def _update_done(self, manifest, err, silent):
++        self._updating = False
++        if err is not None:
++            if not silent:
++                messagebox.showerror(APP_NAME, f"업데이트하지 못했습니다.\n{err}")
++            return
++        if not manifest:
++            if not silent:
++                if updater.remote_manifest() is None:
++                    messagebox.showinfo(APP_NAME, "업데이트 서버에 연결하지 못했습니다.\n인터넷 연결을 확인하세요.")
++                else:
++                    messagebox.showinfo(APP_NAME, f"최신 버전입니다. (버전 {updater.local_version()})")
++            return
++        notes = manifest.get("notes", "")
++        msg = f"포토뷰가 새 버전({manifest.get('version')})으로 업데이트되었습니다."
++        if notes:
++            msg += f"\n\n바뀐 점:\n{notes}"
++        msg += "\n\n지금 다시 시작해서 적용할까요?\n(아니요 → 다음에 켤 때 적용)"
++        if messagebox.askyesno(APP_NAME, msg):
++            self.restart()
++
++    def restart(self):
++        if not self.confirm_discard():
++            return
++        args = [sys.executable, os.path.join(APP_DIR, "image_viewer.py")]
++        if self.path and os.path.exists(self.path):
++            args.append(self.path)
++        self.dirty = False
++        self.quit()  # 설정을 먼저 저장하고 닫은 다음 새로 띄운다
++        try:
++            subprocess.Popen(args, cwd=APP_DIR)
++        except Exception:
++            pass
++
+     def help_dialog(self):
+         d, f = self._dialog("단축키 안내")
+         keys = [("끌어다 놓기", "탐색기에서 사진·폴더를 창에 놓으면 열기"),
+@@ -2315,7 +2504,7 @@
+         self.root.attributes("-fullscreen", self.fullscreen)
+         if self.fullscreen:
+             self.root.config(menu="")
+-            for w in (self.toolbar, self.status, self.strip_frame, self.tree_frame):
++            for w in (self.toolbar, self.status, self.strip_frame, self.tree_frame, self.addr_frame):
+                 w.pack_forget()
+             self.canvas.configure(bg="black")
+         else:
+@@ -2327,7 +2516,8 @@
+ 
+     def _relayout(self):
+         """툴바 · 상태바 · 썸네일 띠 · 폴더 트리 · 캔버스를 순서대로 다시 배치"""
+-        for w in (self.toolbar, self.status, self.strip_frame, self.tree_frame, self.canvas):
++        for w in (self.toolbar, self.status, self.strip_frame, self.tree_frame, self.addr_frame,
++                  self.canvas):
+             w.pack_forget()
+         self.toolbar.pack(side="top", fill="x")
+         self.status.pack(side="bottom", fill="x")
+@@ -2335,6 +2525,7 @@
+             self.strip_frame.pack(side="bottom", fill="x")
+         if self.show_tree:
+             self.tree_frame.pack(side="left", fill="y")
++            self.addr_frame.pack(side="top", fill="x")
+         self.canvas.pack(side="top", fill="both", expand=True)
+ 
+     def toggle_strip(self):
+@@ -2345,6 +2536,195 @@
+         if self.show_strip:
+             self._highlight_thumb()
+ 
++    # ---------- 주소창 (모아보기 위) ----------
++    def _build_addr(self):
++        sc = self.ui_scale
++        f = self.addr_frame = tk.Frame(self.root, bg=PANEL)
++        inner = tk.Frame(f, bg=PANEL)
++        inner.pack(fill="x", padx=(8, 10), pady=(6, 6))
++
++        def btn(text, cmd):
++            l = tk.Label(inner, text=text, bg=PANEL, fg=FG, font=("Malgun Gothic", 11),
++                         cursor="hand2", padx=8, pady=1)
++            l.bind("<Button-1>", lambda e: cmd())
++            l.bind("<Enter>", lambda e: l.configure(bg=HOVER_BG))
++            l.bind("<Leave>", lambda e: l.configure(bg=PANEL))
++            return l
++        btn("⬆", self.go_up).pack(side="left")
++        self.addr_var = tk.StringVar()
++        box = self.addr_box = tk.Frame(inner, bg=PANEL2, highlightthickness=1, highlightbackground=PANEL2,
++                                       highlightcolor=ACCENT, cursor="xterm")
++        box.pack(side="left", fill="x", expand=True, padx=(4, 4))
++        ic = tk.Label(box, text="📁", bg=PANEL2, fg=FG_DIM, font=("Malgun Gothic", 10))
++        ic.pack(side="left", padx=(6, 0))
++        ic.bind("<Button-1>", lambda e: self._addr_edit())
++        # 평소: 폴더 단계별 글자(누르면 그 위치로) / 빈 곳 클릭: 경로 직접 입력
++        self._crumb_font = ("Malgun Gothic", 10)
++        cf = self.crumb_frame = tk.Frame(box, bg=PANEL2, height=round(28 * sc), cursor="xterm")
++        cf.pack_propagate(False)
++        cf.bind("<Button-1>", lambda e: self._addr_edit())
++        cf.bind("<Configure>", lambda e: self._crumbs_later())
++        self._crumb_key = None
++        self._crumb_job = None
++        e = self.addr_entry = tk.Entry(box, textvariable=self.addr_var, bg=PANEL2, fg=FG, bd=0,
++                                       insertbackground=FG, relief="flat", font=self._crumb_font,
++                                       selectbackground=ACTIVE_BG, selectforeground=FG)
++        # 글자 입력 중에는 창 전체 단축키(Backspace = 위 폴더, 화살표 = 사진 넘기기 등)가 동작하지 않게
++        e.bindtags((str(e), "Entry", "all"))
++        e.bind("<Return>", lambda ev: self._addr_go())
++        e.bind("<KP_Enter>", lambda ev: self._addr_go())
++        e.bind("<Escape>", lambda ev: self.canvas.focus_set())
++        e.bind("<FocusIn>", lambda ev: self.root.after_idle(lambda: (e.select_range(0, "end"), e.icursor("end"))))
++        e.bind("<FocusOut>", lambda ev: self._addr_show_crumbs())
++        self._addr_show_crumbs()
++        btn("이동", self._addr_go).pack(side="left")
++
++    # 주소창 모드 전환
++    def _addr_edit(self):
++        self.crumb_frame.pack_forget()
++        self.addr_var.set(self._grid_folder())
++        self.addr_entry.pack(side="left", fill="x", expand=True, ipady=round(4 * self.ui_scale), padx=(4, 6))
++        self.addr_entry.focus_set()
++
++    def _addr_show_crumbs(self):
++        self.addr_entry.pack_forget()
++        self.crumb_frame.pack(side="left", fill="x", expand=True, padx=(2, 4))
++        self._crumb_key = None
++        self._crumbs_later()
++
++    def _addr_editing(self):
++        try:
++            return self.root.focus_get() is self.addr_entry
++        except Exception:
++            return False
++
++    def _crumbs_later(self):
++        if self._crumb_job:
++            self.root.after_cancel(self._crumb_job)
++        self._crumb_job = self.root.after(30, self._crumbs_build)
++
++    @staticmethod
++    def _path_steps(folder):
++        """'Z:\\가\\나' → [('Z:', 'Z:\\'), ('가', 'Z:\\가'), ('나', 'Z:\\가\\나')]"""
++        folder = os.path.abspath(folder)
++        drive, rest = os.path.splitdrive(folder)
++        steps = []
++        cur = drive + "\\" if drive else os.sep
++        steps.append((drive.rstrip("\\") or os.sep, cur))
++        for part in [x for x in re.split(r"[\\/]+", rest) if x]:
++            cur = os.path.join(cur, part)
++            steps.append((part, cur))
++        return steps
++
++    def _crumbs_build(self):
++        self._crumb_job = None
++        cf = self.crumb_frame
++        if not cf.winfo_ismapped():
++            return
++        folder = self._grid_folder()
++        avail = cf.winfo_width()
++        key = (folder, avail)
++        if key == self._crumb_key:
++            return
++        self._crumb_key = key
++        for w in cf.winfo_children():
++            w.destroy()
++        if not folder:
++            return
++        import tkinter.font as tkfont
++        fn = tkfont.Font(root=self.root, font=self._crumb_font)
++        fb = tkfont.Font(root=self.root, family="Malgun Gothic", size=10, weight="bold")
++        steps = self._path_steps(folder)
++        pad = 14
++        widths = [(fb if i == len(steps) - 1 else fn).measure(n) + pad + fn.measure(" › ") + 6
++                  for i, (n, _) in enumerate(steps)]
++        start = 0
++        more_w = fn.measure("«") + pad
++        while start < len(steps) - 1 and sum(widths[start:]) + (more_w if start else 0) > avail - 20:
++            start += 1
++
++        def crumb(text, cmd, bold=False):
++            l = tk.Label(cf, text=text, bg=PANEL2, fg=FG, cursor="hand2", padx=5,
++                         font=fb if bold else fn)
++            l.pack(side="left", fill="y")
++            l.bind("<Button-1>", lambda e: cmd())
++            l.bind("<Enter>", lambda e: l.configure(bg=ACTIVE_BG))
++            l.bind("<Leave>", lambda e: l.configure(bg=PANEL2))
++            return l
++
++        def arrow(path):
++            l = tk.Label(cf, text="›", bg=PANEL2, fg=FG_DIM, cursor="hand2", padx=3, font=fn)
++            l.pack(side="left", fill="y")
++            l.bind("<Button-1>", lambda e: self._crumb_menu(path, l))
++            l.bind("<Enter>", lambda e: l.configure(bg=ACTIVE_BG, fg=FG))
++            l.bind("<Leave>", lambda e: l.configure(bg=PANEL2, fg=FG_DIM))
++
++        if start:  # 앞쪽이 길어 안 보이는 단계들
++            crumb("«", lambda: self._crumb_hidden_menu(steps[:start]))
++        for i in range(start, len(steps)):
++            name, path = steps[i]
++            last = i == len(steps) - 1
++            crumb(name, lambda p=path: self._crumb_go(p), bold=last)
++            arrow(path)
++
++    def _crumb_go(self, path):
++        self.canvas.focus_set()
++        if os.path.normcase(os.path.abspath(path)) != os.path.normcase(os.path.abspath(self._grid_folder() or ".")):
++            self.open_path(path)
++
++    def _crumb_menu(self, path, widget):
++        """'›' 를 누르면 그 폴더 안의 하위 폴더 목록"""
++        m = tk.Menu(self.root, tearoff=0)
++        subs = self._subdirs(path)
++        for p in subs[:60]:
++            m.add_command(label=os.path.basename(p), command=lambda p=p: self._crumb_go(p))
++        if len(subs) > 60:
++            m.add_command(label=f"… 외 {len(subs) - 60}개", state="disabled")
++        if not subs:
++            m.add_command(label="(하위 폴더 없음)", state="disabled")
++        m.tk_popup(widget.winfo_rootx(), widget.winfo_rooty() + widget.winfo_height())
++
++    def _crumb_hidden_menu(self, steps):
++        m = tk.Menu(self.root, tearoff=0)
++        for name, p in reversed(steps):
++            m.add_command(label=p, command=lambda p=p: self._crumb_go(p))
++        w = self.crumb_frame
++        m.tk_popup(w.winfo_rootx(), w.winfo_rooty() + w.winfo_height())
++
++    def _addr_focus(self):
++        if not self.show_tree:
++            self.toggle_tree()
++        self.root.after_idle(self._addr_edit)
++        return "break"
++
++    def _addr_sync(self, force=False):
++        """주소창에 지금 폴더 표시 (입력 중이면 건드리지 않음)"""
++        if not hasattr(self, "crumb_frame"):
++            return
++        if self._addr_editing() and not force:
++            return
++        if not self._addr_editing():
++            self._crumbs_later()
++
++    def _addr_go(self):
++        raw = self.addr_var.get().strip().strip('"').strip("'").strip()
++        if not raw:
++            return
++        p = os.path.expandvars(os.path.expanduser(raw))
++        if len(p) == 2 and p[1] == ":":  # "D:" → "D:\"
++            p += "\\"
++        if os.path.isdir(p) or (os.path.isfile(p) and os.path.splitext(p)[1].lower() in EXTS):
++            self.canvas.focus_set()
++            self.open_path(p)
++            self._addr_sync(force=True)
++        elif os.path.isfile(p):  # 사진이 아닌 파일 → 그 파일이 있는 폴더로
++            self.canvas.focus_set()
++            self.open_path(os.path.dirname(p))
++            self._addr_sync(force=True)
++        else:
++            self.flash(f"경로를 찾을 수 없습니다: {raw}", 2500)
++            self.addr_entry.focus_set()
++
+     # ---------- 폴더 트리 ----------
+     def _build_tree(self):
+         sc = self.ui_scale
+@@ -2395,6 +2775,7 @@
+         t.bind("<<TreeviewOpen>>", lambda e: self._tree_fill(t.focus()))
+         t.bind("<<TreeviewSelect>>", self._tree_selected)
+         t.bind("<Escape>", lambda e: self.canvas.focus_set())
++        t.bind("<BackSpace>", lambda e: (self.go_up(), self.tree.focus_set()))
+         t.bind("<F11>", lambda e: self.toggle_fullscreen())
+         self._tree_paths = {}
+         self._tree_job = None
+@@ -2524,6 +2905,7 @@
+             self._end_selection()
+         self._relayout()
+         if self.show_tree:
++            self._grid_dirs = (None, [])
+             self._grid_see(self.index)
+             folder = os.path.dirname(self.path) if self.path else self.cfg.get("last_dir")
+             self.root.after_idle(lambda: self._tree_reveal(folder))
+@@ -2570,55 +2952,126 @@
+         x0 = max(8, (cw - cols * cell_w) // 2)
+         return t, cell_w, cell_h, head, cols, x0
+ 
++    def _grid_folder(self):
++        """모아보기가 보여 주는 지금 폴더"""
++        if self.path:
++            return os.path.dirname(self.path)
++        return self.cfg.get("last_dir") or ""
++
++    def _parent_of(self, folder):
++        """위(상위) 폴더 경로. 드라이브 맨 위면 None"""
++        if not folder:
++            return None
++        parent = os.path.dirname(folder.rstrip("\\"))
++        if not parent or os.path.normcase(parent.rstrip("\\")) == os.path.normcase(folder.rstrip("\\")):
++            return None
++        if len(parent) == 2 and parent[1] == ":":
++            parent += "\\"
++        return parent
++
++    def _grid_subdirs(self):
++        """모아보기 폴더 칸 목록: [위 폴더(있으면)] + 하위 폴더들"""
++        folder = self._grid_folder()
++        if not folder:
++            self._grid_has_up = False
++            return []
++        if self._grid_dirs[0] != folder:
++            up = self._parent_of(folder)
++            self._grid_has_up = up is not None
++            self._grid_dirs = (folder, ([up] if up else []) + self._subdirs(folder))
++        return self._grid_dirs[1]
++
++    _grid_has_up = False
++
++    def _draw_up_icon(self, c, cx, cy, t, sel):
++        self._draw_folder_icon(c, cx, cy, t, sel)
++        a = round(t * 0.16)
++        y = cy + round(t * 0.08)
++        c.create_polygon(cx, y - a, cx - a, y, cx - a // 2, y, cx - a // 2, y + a,
++                         cx + a // 2, y + a, cx + a // 2, y, cx + a, y,
++                         fill="#ffffff", outline="#c98f1c", width=1)
++
++    def _draw_folder_icon(self, c, cx, cy, t, sel):
++        w, h = round(t * 0.78), round(t * 0.56)
++        x0, y0 = cx - w // 2, cy - h // 2 + round(t * 0.04)
++        tab_w, tab_h = round(w * 0.38), round(t * 0.08)
++        back, front = ("#e8b340", "#ffd36b") if not sel else ("#e0a52a", "#ffcc4d")
++        c.create_polygon(x0, y0, x0 + tab_w, y0, x0 + tab_w + tab_h, y0 - tab_h + tab_h,
++                         x0 + w, y0, x0 + w, y0 + h, x0, y0 + h, fill=back, outline="")
++        c.create_polygon(x0, y0 - tab_h, x0 + tab_w, y0 - tab_h, x0 + tab_w + tab_h, y0,
++                         x0, y0, fill=back, outline="")
++        c.create_rectangle(x0, y0 + round(h * 0.18), x0 + w, y0 + h, fill=front, outline="")
++
+     def _render_grid(self, cw, ch):
+         c = self.canvas
+         self._sync_selbar()
+         t, cell_w, cell_h, head, cols, x0 = self._grid_metrics(cw)
+         self._grid_cols = cols
++        dirs = self._grid_subdirs()
++        nd = len(dirs)
++        nsub = nd - (1 if self._grid_has_up else 0)
++        if self.grid_dir_sel is not None and self.grid_dir_sel >= nd:
++            self.grid_dir_sel = None
+         n = len(self.files)
+-        rows = (n + cols - 1) // cols
++        slots = nd + n
++        rows = (slots + cols - 1) // cols
+         total = head + rows * cell_h + 12
+         self.grid_top = max(0, min(self.grid_top, total - ch))
+         top = self.grid_top
+-        folder = os.path.dirname(self.files[0]) if self.files else (self.cfg.get("last_dir") or "")
++        folder = self._grid_folder()
++        self._addr_sync()
+         name = os.path.basename(folder.rstrip("\\")) or folder
+         c.create_text(x0 + 4, head // 2 - top, anchor="w", fill=FG, font=("Malgun Gothic", 13, "bold"),
+                       text=f"📁 {name}")
++        counts = (f"폴더 {nsub}개  ·  " if nsub else "") + f"사진 {n}장"
+         c.create_text(cw - x0 - 4, head // 2 - top, anchor="e", fill=FG_DIM, font=("Malgun Gothic", 9),
+-                      text=f"사진 {n}장  ·  클릭 = 선택  ·  더블클릭 / Enter = 크게 보기")
+-        if not n:
++                      text=f"{counts}  ·  더블클릭 / Enter = 열기  ·  Backspace = 위 폴더")
++        if not slots:
+             c.create_text(cw // 2, ch // 2, fill=FG_DIM, font=("Malgun Gothic", 12),
+                           text="이 폴더에는 사진이 없습니다 — 왼쪽에서 다른 폴더를 고르세요")
+             self._grid_cells = []
+             return
+         first = max(0, (top - head) // cell_h) * cols
+-        last = min(n, ((top + ch - head) // cell_h + 1) * cols)
++        last = min(slots, ((top + ch - head) // cell_h + 1) * cols)
+         self._grid_cells = []
+         self._grid_tk = {}
+         want = []
+         fnt = ("Malgun Gothic", 9)
+-        for i in range(first, last):
+-            r, k = divmod(i, cols)
++        for j in range(first, last):
++            r, k = divmod(j, cols)
+             x = x0 + k * cell_w
+             y = head + r * cell_h - top
+-            self._grid_cells.append((i, x, y, x + cell_w, y + cell_h))
+-            sel = i == self.index
+-            if sel:
+-                c.create_rectangle(x + 2, y + 2, x + cell_w - 2, y + cell_h - 2,
+-                                   fill=ACTIVE_BG, outline=ACCENT, width=2)
++            self._grid_cells.append((j, x, y, x + cell_w, y + cell_h))
+             cx, cy = x + cell_w // 2, y + 8 + t // 2
+-            p = self.files[i]
+-            im = self._gthumb.get(p)
+-            if im is None:
+-                c.create_rectangle(cx - t // 2, cy - t // 2, cx + t // 2, cy + t // 2, fill=PANEL2, outline="")
+-                want.append(p)
+-            elif im is False:
+-                c.create_text(cx, cy, text="✕", fill=FG_DIM, font=("Malgun Gothic", 14))
++            if j < nd:  # 하위 폴더 칸
++                sel = j == self.grid_dir_sel
++                if sel:
++                    c.create_rectangle(x + 2, y + 2, x + cell_w - 2, y + cell_h - 2,
++                                       fill=ACTIVE_BG, outline=ACCENT, width=2)
++                if j == 0 and self._grid_has_up:
++                    self._draw_up_icon(c, cx, cy, t, sel)
++                    label = "⬆ 위 폴더"
++                else:
++                    self._draw_folder_icon(c, cx, cy, t, sel)
++                    label = os.path.basename(dirs[j])
+             else:
+-                ph = ImageTk.PhotoImage(im)
+-                self._grid_tk[i] = ph
+-                c.create_image(cx, cy, image=ph)
+-            label = os.path.basename(p)
++                i = j - nd
++                sel = i == self.index and self.grid_dir_sel is None
++                if sel:
++                    c.create_rectangle(x + 2, y + 2, x + cell_w - 2, y + cell_h - 2,
++                                       fill=ACTIVE_BG, outline=ACCENT, width=2)
++                p = self.files[i]
++                im = self._gthumb.get(p)
++                if im is None:
++                    c.create_rectangle(cx - t // 2, cy - t // 2, cx + t // 2, cy + t // 2, fill=PANEL2, outline="")
++                    want.append(p)
++                elif im is False:
++                    c.create_text(cx, cy, text="✕", fill=FG_DIM, font=("Malgun Gothic", 14))
++                else:
++                    ph = ImageTk.PhotoImage(im)
++                    self._grid_tk[j] = ph
++                    c.create_image(cx, cy, image=ph)
++                label = os.path.basename(p)
+             if len(label) > 22:
+                 label = label[:10] + "…" + label[-10:]
+             c.create_text(cx, y + t + 22, text=label, fill=FG if sel else FG_DIM, font=fnt, width=cell_w - 8)
+@@ -2628,7 +3081,8 @@
+             by = (ch - bh) * top // max(1, total - ch)
+             c.create_rectangle(cw - 7, by + 2, cw - 3, by + bh - 2, fill="#cfc6ea", outline="")
+         # 보이는 것 먼저, 그다음 아래쪽 몇 줄 미리
+-        ahead = [self.files[j] for j in range(last, min(n, last + cols * 3)) if self.files[j] not in self._gthumb]
++        lo = max(0, last - nd)
++        ahead = [self.files[i] for i in range(lo, min(n, lo + cols * 3)) if self.files[i] not in self._gthumb]
+         self._grid_want = want + ahead
+         if self._grid_want:
+             self._grid_event.set()
+@@ -2661,12 +3115,46 @@
+                     self._gthumb.popitem(last=False)
+                 self._grid_ready = True
+ 
+-    def _grid_at(self, x, y):
+-        for i, x0, y0, x1, y1 in self._grid_cells:
+-            if x0 <= x <= x1 and y0 <= y <= y1 and i < len(self.files):
+-                return i
++    def _grid_hit(self, x, y):
++        """모아보기에서 (x, y) 칸: ("dir", 폴더 번호) / ("img", 사진 번호) / None"""
++        nd = len(self._grid_dirs[1])
++        for j, x0, y0, x1, y1 in self._grid_cells:
++            if x0 <= x <= x1 and y0 <= y <= y1:
++                if j < nd:
++                    return ("dir", j)
++                if j - nd < len(self.files):
++                    return ("img", j - nd)
+         return None
+ 
++    def _grid_at(self, x, y):
++        hit = self._grid_hit(x, y)
++        return hit[1] if hit and hit[0] == "img" else None
++
++    def _grid_open_dir(self, k):
++        dirs = self._grid_dirs[1]
++        if 0 <= k < len(dirs):
++            self.open_path(dirs[k])
++
++    def go_up(self):
++        """Backspace: 위(상위) 폴더로"""
++        folder = self._grid_folder()
++        if not folder:
++            return
++        parent = self._parent_of(folder)
++        if not parent:
++            return self.flash("가장 위 폴더입니다")
++        came = os.path.normcase(os.path.abspath(folder))
++        self.open_path(parent)
++        if self._grid_folder() and os.path.normcase(self._grid_folder().rstrip("\\")) == os.path.normcase(parent.rstrip("\\")):
++            dirs = self._grid_subdirs()
++            k = next((i for i, d in enumerate(dirs) if os.path.normcase(os.path.abspath(d)) == came), None)
++            if k is not None:  # 방금 나온 폴더를 골라 둔다
++                self.grid_dir_sel = k
++                cw = max(1, self.canvas.winfo_width())
++                t, cell_w, cell_h, head, cols, x0 = self._grid_metrics(cw)
++                self.grid_top = max(0, head + (k // cols) * cell_h - 8)
++                self.render()
++
+     def _grid_scroll(self, dy):
+         self.grid_top = max(0, self.grid_top + dy)
+         self.render()
+@@ -2677,7 +3165,7 @@
+             return
+         cw, ch = max(1, self.canvas.winfo_width()), max(1, self.canvas.winfo_height())
+         t, cell_w, cell_h, head, cols, x0 = self._grid_metrics(cw)
+-        y = head + (i // cols) * cell_h
++        y = head + ((i + len(self._grid_dirs[1])) // cols) * cell_h
+         if y < self.grid_top:
+             self.grid_top = max(0, y - 8)
+         elif y + cell_h > self.grid_top + ch:
+@@ -2686,6 +3174,10 @@
+     def _grid_move(self, d):
+         if not self.files:
+             return
++        if self.grid_dir_sel is not None:  # 폴더를 고른 상태에서 화살표 = 사진으로
++            self.grid_dir_sel = None
++            self._grid_see(self.index)
++            return self.render()
+         i = max(0, min(len(self.files) - 1, self.index + d))
+         if i != self.index:
+             self._grid_see(i)
