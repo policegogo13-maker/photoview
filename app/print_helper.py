@@ -65,8 +65,9 @@ def direct_print(paths):
     hdc.DeleteDC()
 
 
-def main():
-    paths = [p for p in sys.argv[1:] if os.path.isfile(p)]
+def main(args=None):
+    args = sys.argv[1:] if args is None else args
+    paths = [p for p in args if os.path.isfile(p)]
     if not paths:
         _msg("인쇄할 사진을 찾지 못했습니다.", MB_OK | MB_ICONWARN)
         return

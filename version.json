@@ -1,17 +1,24 @@
 {
- "version": 1,
- "notes": "",
+ "version": 2,
+ "notes": "PC 판과 합침: 알씨식 도구(이름 한꺼번에 바꾸기 · 사진 합치기/콜라주 · GIF 움짤 · 그리기/스티커/말풍선 · 워터마크 · 날짜별 폴더 정리 · 중복 사진 찾기 · EXIF/지도 · 화면 캡처 · 즐겨찾기), 효과 18가지, 이미지 보정, 인쇄 창, 파일 복사/붙여넣기, 여러 장 선택, 주소창/찾기, 마우스 측면 버튼, 보이는 대로 복사/저장. 이 PC에서 고친 파일이 있으면 업데이트 전에 물어봄.",
  "files": {
   "PhotoView.exe": "2806f11a7c372061f1ccc9269de99a82bae8b3c6c98f347ec5976d85b239432e",
+  "alsee.py": "b910d49ec56910b8d801dba6c7599b260484a949aaa43b167d3155eab0f980c9",
+  "correct.py": "2a3c8fe2871e981f3b65f3e527c6d45de7713a16d3919cb0ab190eb6f5e58ea2",
+  "cute_dialogs.py": "adc449584d8b4781895eaefbb0251320d913e4d572bf2fe55c6b6ac92cd1ddb3",
   "dragout.py": "ad5cd908772ebfbf00725688e845ba0d10e0b8fb772e5f17eb886983c40d3ba6",
-  "extras.py": "ca143dd8146f462effc44a5a4eb22e64aa1993843fc75486e340dc53c29cace5",
-  "icons.py": "3b97f43d15d05fd4102128dd36bd21b7be0954b967436e8864fbae1baed259ea",
-  "image_viewer.py": "a3acee9f54e0243faf928ba2532aae6ef6c4269d64bc7f3cfef3922ff965d654",
+  "extras.py": "fb06e030e23f08a072ed2aeae7d535e10e0ef456dc5e19cecfb7795e4c3c56b0",
+  "fileclip.py": "cf3c5595a05060f0344a5ce4d47256b8489bd3139b60dd1c947804abf867bab7",
+  "icons.py": "e419af48b2aab0b11b04dea550e5411a6bbed9dadd9324ec3efe3a7108c9e588",
+  "image_viewer.py": "08a917ed86934e3d011f827a827ed5859025105d51df58c385ea7efe60e17ac7",
   "launcher/PhotoView.cs": "c6eced20d7f5a28dc80e5c4721ed28283abf758de3e9e6a4f9e8eb4c55a45752",
   "photoview.ico": "bd1cba0de8f74e840705e2d3e93da31ce5b1ece9e17d6b7211942e26325bbfca",
-  "print_helper.py": "8a613d6c04d36c426116dcda6cba0e85b1ecfb05d6226b8dd3676e8ec0a1f4cd",
-  "updater.py": "5f487b4b9fd9c0221729d14f200ff90e9cf03e03365168380fc1c55a197fcf76",
-  "upscale.py": "7d0577a7fddc4d828cd9f034f94b6cce97724e3e3210642f01b1004ebf86a917",
-  "winassoc.py": "fc5b8fb401a5ac3592daf4f777ec1de45337b6d63ed65524a98cbb939b36b948"
+  "print_dialog.py": "8a8646f48d0bcfaac776481ddc715a734466bfb9ea846c11fad8452df978a978",
+  "print_helper.py": "6dbf5df63f562baeb8c3f1ada59e62800317765ea779fbaf8ef6200a3ff0b0cf",
+  "setup_tasks.py": "138a5e88a4a3ad4b044d067f4f6fc3cc46b8f86f6169f3cbe0af827c83ac3a6d",
+  "sidebuttons.py": "400f7f8fcde4e4e04252850cf793a94e65efa15f0599daa308ff09266c9785cc",
+  "updater.py": "419a2564d1bb1795b74407e3bd1d54ec05e0d3f20b5de2a2308ff8ab2f721b37",
+  "upscale.py": "42be7d11ab77370afa579b904e655f0fabb5370b8d3cbfa785575b5de01fa38c",
+  "winassoc.py": "28a33f208b819e9f90c711f89fdfe4e6aced918a8ed73943fb3205b4b486c752"
  }
 }

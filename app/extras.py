@@ -19,7 +19,7 @@ from tkinter import ttk, filedialog, messagebox, colorchooser
 from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageOps, ImageChops
 
 APP_NAME = "포토뷰"
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
+APP_DIR = (os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__)))
 WORK_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "PhotoView")
 PRINTABLE = {".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".bmp", ".gif", ".tif", ".tiff"}
 FONT_DIR = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
@@ -72,6 +72,27 @@ def _proxy(img, limit=1600):
 
 # ═════════════════════ 인쇄 ═════════════════════
 def print_images(app):
+    """포토뷰 인쇄 창 (미리보기 · 여러 장 배치 · 크기 지정 · 배율)"""
+    if app.img is None:
+        return
+    import print_dialog
+    try:
+        print_dialog.open_dialog(app)
+    except Exception as ex:  # 프린터 정보를 못 읽는 PC 등: Windows 사진 인쇄 창으로
+        app.flash(f"인쇄 창을 열 수 없어 Windows 사진 인쇄로 엽니다 ({ex})", 3500)
+        print_wizard(app)
+
+
+def print_wizard_paths(app, paths):
+    if getattr(sys, "frozen", False):
+        cmd = [sys.executable, "--print", *paths]
+    else:
+        cmd = [_pythonw(), os.path.join(APP_DIR, "print_helper.py"), *paths]
+    subprocess.Popen(cmd, cwd=APP_DIR, creationflags=0x08000000)
+    app.flash(f"Windows 사진 인쇄 창을 여는 중… ({len(paths)}장)", 3000)
+
+
+def print_wizard(app):
     if app.img is None:
         return
     idxs = []
@@ -105,8 +126,11 @@ def print_images(app):
         out = os.path.join(d, f"포토뷰_{int(time.time())}.png")
         _flatten(app.img).save(out)
         paths.append(out)
-    subprocess.Popen([_pythonw(), os.path.join(APP_DIR, "print_helper.py"), *paths],
-                     cwd=APP_DIR, creationflags=0x08000000)
+    if getattr(sys, "frozen", False):  # 설치판: 같은 exe 를 인쇄 모드로
+        cmd = [sys.executable, "--print", *paths]
+    else:
+        cmd = [_pythonw(), os.path.join(APP_DIR, "print_helper.py"), *paths]
+    subprocess.Popen(cmd, cwd=APP_DIR, creationflags=0x08000000)
     app.flash(f"인쇄 창을 여는 중… ({len(paths)}장)", 3000)
 
 

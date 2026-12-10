@@ -21,7 +21,11 @@ from tkinter import ttk, filedialog, messagebox, simpledialog
 import numpy as np
 from PIL import Image, ImageTk, ImageOps, ImageEnhance, ImageFilter
 
+import correct
+import cute_dialogs
+cute_dialogs.install()   # 메시지 상자 · 입력 창을 파스텔 테마로
 import extras
+import alsee             # 알씨 같은 사진 도구 모음
 try:
     import dragout          # 사진을 다른 프로그램으로 끌어다 놓기
 except Exception:
@@ -30,15 +34,26 @@ import icons
 import upscale
 import winassoc
 try:
+    import fileclip          # 탐색기와 파일 복사 · 잘라내기 · 붙여넣기
+except Exception:
+    fileclip = None
+try:
+    import sidebuttons       # 마우스 측면 버튼 (뒤로 · 앞으로)
+except Exception:
+    sidebuttons = None
+try:
     import updater          # GitHub 에서 새 버전 받기
 except Exception:
+    updater = None
+if getattr(sys, "frozen", False):  # 설치판(exe)은 파일을 바꿔 끼우는 방식의 업데이트를 쓰지 않는다
     updater = None
 from collections import OrderedDict
 
 Image.MAX_IMAGE_PIXELS = None
 
 APP_NAME = "포토뷰"
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
+APP_ID = "PhotoView.Viewer"   # 작업 표시줄이 파이썬이 아닌 포토뷰로 알아보게 하는 이름
+APP_DIR = (os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__)))
 CONFIG_PATH = os.path.join(APP_DIR, "settings.json")
 EXTS = {".jpg", ".jpeg", ".jpe", ".png", ".bmp", ".gif", ".tif", ".tiff",
         ".webp", ".ico", ".jfif", ".tga", ".ppm", ".pcx"}
@@ -147,9 +162,10 @@ class _SHFILEOPSTRUCTW(ctypes.Structure):
 
 
 def send_to_recycle_bin(path):
+    paths = [path] if isinstance(path, str) else list(path)
     op = _SHFILEOPSTRUCTW()
     op.wFunc = 3  # FO_DELETE
-    op.pFrom = os.path.abspath(path) + "\0"
+    op.pFrom = "\0".join(os.path.abspath(p) for p in paths) + "\0"
     op.fFlags = 0x40 | 0x10 | 0x4 | 0x400  # ALLOWUNDO | NOCONFIRMATION | SILENT | NOERRORUI
     res = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
     if res != 0 or op.fAnyOperationsAborted:
@@ -400,6 +416,15 @@ class App:
         self.view_n = self.cfg.get("view_n", 1) if self.cfg.get("view_n") in (1, 2, 4) else 1
         self._drops = []
         self._dragging_out = False
+        self._pick_cb = None               # 보정 창 스포이드가 기다리는 중이면 콜백
+        self.sel = set()                   # 여러 장 선택 (경로). 비어 있으면 '지금 사진 한 장'
+        self._anchor = None                # Shift 범위 선택 기준
+        self._pending_single = None        # 선택 무리를 눌렀다 그냥 떼면 그 한 장만
+        self._cur_folder = None            # 지금 보고 있는 폴더
+        self._hist_back, self._hist_fwd = [], []
+        self._hist_nav = False
+        self._filter = ""                  # 이름으로 찾기
+        self._scan_mtime = {}
         if dragout:
             try:
                 dragout.init()
@@ -417,6 +442,10 @@ class App:
             self.filedrop = FileDrop(self.root, self._on_drop_in)
         except Exception:
             self.filedrop = None
+        try:
+            self.sidebtn = sidebuttons.SideButtons(self.root, self.side_back, self.side_forward) if sidebuttons else None
+        except Exception:
+            self.sidebtn = None
         try:  # 앱 폴더를 옮겼다면 연결 프로그램 경로 자동 갱신
             winassoc.refresh_if_moved(sorted(EXTS))
         except Exception:
@@ -470,7 +499,19 @@ class App:
         st.map("TButton", background=[("active", ACTIVE_BG), ("pressed", PRESS_BG)])
         st.configure("Accent.TButton", background=ACCENT, foreground="white")
         st.map("Accent.TButton", background=[("active", "#a48cf5"), ("disabled", "#cfc6ea")])
-        st.configure("Horizontal.TScale", background=PANEL, troughcolor=PANEL2)
+        st.configure("Horizontal.TScale", background="#b9a6f7", troughcolor=PANEL2,
+                     bordercolor=PANEL2, lightcolor="#cdbdfa", darkcolor="#a48cf5")
+        st.map("Horizontal.TScale", background=[("active", ACCENT)])
+        for w in ("TCheckbutton", "TRadiobutton"):
+            st.configure(w, indicatorbackground=PANEL, indicatorforeground=ACCENT,
+                         indicatormargin=(0, 0, 6, 0), upperbordercolor="#cdbdfa", lowerbordercolor="#cdbdfa")
+            st.map(w, indicatorbackground=[("selected", "#f0eaff"), ("active", HOVER_BG)])
+        st.configure("Vertical.TScrollbar", background=PANEL2, troughcolor=PANEL, bordercolor=PANEL,
+                     arrowcolor=FG_DIM, lightcolor=PANEL2, darkcolor=PANEL2)
+        st.configure("Horizontal.TScrollbar", background=PANEL2, troughcolor=PANEL, bordercolor=PANEL,
+                     arrowcolor=FG_DIM, lightcolor=PANEL2, darkcolor=PANEL2)
+        st.map("Vertical.TScrollbar", background=[("active", "#d8caff")])
+        st.map("Horizontal.TScrollbar", background=[("active", "#d8caff")])
         st.configure("TCombobox", fieldbackground=PANEL2, background=PANEL2, foreground=FG,
                      arrowcolor=FG)
         st.map("TCombobox", fieldbackground=[("readonly", PANEL2)], background=[("readonly", PANEL2)],
@@ -484,6 +525,8 @@ class App:
         self._make_icons()
         self._build_menu()
         self._build_toolbar()
+
+        self._build_addrbar()
 
         # 상태바
         self.status = tk.Frame(r, bg=PANEL, height=26)
@@ -516,10 +559,10 @@ class App:
         self.canvas.bind("<ButtonRelease-1>", self._release)
         self.canvas.bind("<Double-Button-1>", self._double)
         self.canvas.bind("<Button-3>", self._context_menu)
+        r.bind("<FocusIn>", lambda e: self._maybe_refresh(), add="+")
 
         # 왼쪽 폴더 트리 (사진 더블클릭으로 열고 닫기)
         self._build_tree()
-        self._build_addr()
         self._relayout()
 
     # ---------- 아이콘 ----------
@@ -540,7 +583,8 @@ class App:
     def _filters(self):
         E = self.apply_edit
         return [
-            ("자동 레벨", "adjust", lambda: E(lambda im: on_rgb(im, lambda x: ImageOps.autocontrast(x, cutoff=0.5)), "자동 레벨")),
+            ("✨ 자동 보정", "adjust", self.auto_correct),
+            ("자동 레벨", None, lambda: E(lambda im: on_rgb(im, lambda x: ImageOps.autocontrast(x, cutoff=0.5)), "자동 레벨")),
             ("히스토그램 평활화", None, lambda: E(lambda im: on_rgb(im, ImageOps.equalize), "평활화")),
             None,
             ("흑백", "bw", lambda: E(lambda im: on_rgb(im, lambda x: ImageOps.grayscale(x).convert("RGB")), "흑백")),
@@ -550,7 +594,9 @@ class App:
             ("선명하게", "effects", lambda: E(lambda im: on_rgb(im, lambda x: x.filter(ImageFilter.UnsharpMask(2, 80, 2))), "선명하게")),
             ("흐리게", None, lambda: E(lambda im: on_rgb(im, lambda x: x.filter(ImageFilter.GaussianBlur(2))), "흐리게")),
             ("노이즈 제거", None, lambda: E(lambda im: on_rgb(im, denoise), "노이즈 제거")),
-        ]
+            None,
+        ] + [None if it is None else (it[0], None, (lambda lab=it[0], fn=it[1]: E(lambda im: on_rgb(im, fn), lab)))
+             for it in alsee.FILTERS]
 
     def _add(self, m, label, cmd, accel=None, icon=None):
         kw = dict(label=label, command=cmd, image=self.ic_menu[icon or "_blank"], compound="left")
@@ -575,14 +621,19 @@ class App:
         m.add_separator()
         A(m, "저장", self.save, "Ctrl+S", "save")
         A(m, "다른 이름으로 저장...", self.save_as, "Ctrl+Shift+S", "save_as")
+        self._capture_cascade(m)
         A(m, "인쇄...", self.print_images, "Ctrl+P", "print")
         A(m, "일괄 변환 · 크기 줄이기...", lambda: extras.batch_dialog(self), None, "batch")
         m.add_separator()
         A(m, "이름 바꾸기...", self.rename_file, "F2", "rename")
         A(m, "휴지통으로 삭제", self.delete_file, "Delete", "delete")
+        A(m, "영구 삭제", lambda: self.delete_file(permanent=True), "Shift+Delete", "delete")
         A(m, "탐색기에서 보기", self.reveal, None, "reveal")
         A(m, "다른 앱으로 열기...", lambda: extras.open_with(self), None, "openwith")
-        A(m, "파일 경로 복사", lambda: extras.copy_path(self), None, "copy")
+        A(m, "파일 경로 복사", self.copy_paths, "Ctrl+Shift+C", "copy")
+        A(m, "속성 (Windows)", self.properties, "Alt+Enter", "info")
+        A(m, "새 폴더...", self.new_folder, "Ctrl+Shift+N", "folder")
+        A(m, "새 창", self.new_window, "Ctrl+N", "open")
         A(m, "바탕화면 배경으로 설정", lambda: extras.set_wallpaper(self), None, "wallpaper")
         A(m, "파일 정보", self.info_dialog, "I", "info")
         m.add_separator()
@@ -596,8 +647,12 @@ class App:
         A(m, "실행 취소", self.do_undo, "Ctrl+Z", "undo")
         A(m, "다시 실행", self.do_redo, "Ctrl+Y", "redo")
         m.add_separator()
-        A(m, "이미지 복사", self.copy_image, "Ctrl+C", "copy")
-        A(m, "붙여넣기 (새 이미지)", self.paste_image, "Ctrl+V", "paste")
+        A(m, "복사 (파일 · 이미지)", self.copy_files, "Ctrl+C", "copy")
+        A(m, "잘라내기", lambda: self.copy_files(cut=True), "Ctrl+X", "_blank")
+        A(m, "붙여넣기", self.paste_image, "Ctrl+V", "paste")
+        A(m, "모두 선택", self.select_all, "Ctrl+A", "_blank")
+        self._add_transfer_menus(m)
+        self._capture_cascade(m)
         m.add_separator()
         A(m, "자르기 모드", self.toggle_crop, "C", "crop")
         A(m, "크기 변경...", self.resize_dialog, "Ctrl+R", "resize")
@@ -614,7 +669,13 @@ class App:
         mb.add_cascade(label="꾸미기", menu=m)
 
         m = mk()
-        A(m, "밝기·대비·색상...", self.adjust_dialog, "Ctrl+E", "adjust")
+        A(m, "✨ 자동 보정", self.auto_correct, "A", "upscale")
+        A(m, "이미지 보정 (빛 · 색 · 디테일)...", self.adjust_dialog, "Ctrl+E", "adjust")
+        pm = tk.Menu(m, tearoff=0)
+        for name, _ in correct.PRESETS[2:]:
+            pm.add_command(label=name, command=lambda n=name: self.adjust_dialog(preset=n))
+        m.add_cascade(label="추천 보정 미리보기", menu=pm, image=self.ic_menu["effects"], compound="left")
+        A(m, "적목 제거 (빨간 눈 영역 선택)", self.red_eye_mode, None, "_blank")
         m.add_separator()
         self._fill_filters(m)
         mb.add_cascade(label="보정", menu=m)
@@ -648,14 +709,23 @@ class App:
         mb.add_cascade(label="보기", menu=m)
 
         m = mk()
+        self._fill_tools(m)
+        mb.add_cascade(label="도구", menu=m)
+
+        self.fav_menu = mk()
+        self.fav_menu.configure(postcommand=self._fill_favorites)
+        mb.add_cascade(label="즐겨찾기", menu=self.fav_menu)
+
+        m = mk()
         A(m, "단축키 안내", self.help_dialog, "F1", "help")
-        m.add_separator()
-        A(m, "업데이트 확인", lambda: self.check_update(silent=False))
-        self.auto_update_var = tk.BooleanVar(value=self.cfg.get("auto_update", True))
-        m.add_checkbutton(label="자동 업데이트 (시작할 때 확인)", variable=self.auto_update_var,
-                          command=lambda: self.cfg.__setitem__("auto_update", self.auto_update_var.get()))
-        ver = updater.local_version() if updater else 0
-        m.add_command(label=f"포토뷰 버전 {ver}", state="disabled")
+        if updater:
+            m.add_separator()
+            A(m, "업데이트 확인", lambda: self.check_update(silent=False))
+            self.auto_update_var = tk.BooleanVar(value=self.cfg.get("auto_update", True))
+            m.add_checkbutton(label="자동 업데이트 (시작할 때 확인)", variable=self.auto_update_var,
+                              command=lambda: self.cfg.__setitem__("auto_update", self.auto_update_var.get()))
+            ver = updater.local_version() if updater else 0
+            m.add_command(label=f"포토뷰 버전 {ver}", state="disabled")
         mb.add_cascade(label="도움말", menu=m)
         self.root.config(menu=mb)
         self.menubar = mb
@@ -671,7 +741,7 @@ class App:
              ("folder", "폴더", "폴더 통째로 열기  Ctrl+Shift+O", self.open_folder_dialog, None),
              ("save", "저장", "원본에 저장  Ctrl+S", self.save, "dirty"),
              ("save_as", "다른 이름", "다른 이름으로 저장  Ctrl+Shift+S", self.save_as, "img"),
-             ("print", "인쇄", "인쇄  Ctrl+P\n(두 장·네 장 보기에서는 보이는 사진을 모두 인쇄)", self.print_images, "img")],
+             ("print", "인쇄", "인쇄  Ctrl+P\n미리보기 · 한 장에 여러 장 · 증명사진 등 크기 지정 · 배율", self.print_images, "img")],
             [("prev", "이전", "이전 사진  ←  (휠 위)", self.prev, "prev"),
              ("next", "다음", "다음 사진  →  (휠 아래)", self.next, "next")],
             [("view1", "한 장", "한 장 보기  Ctrl+1", lambda: self.set_view(1), None),
@@ -687,7 +757,7 @@ class App:
              ("flip_v", "상하", "상하 뒤집기  V", self.flip_v, "img")],
             [("crop", "자르기", "드래그로 영역 선택 → Enter  C", self.toggle_crop, "img"),
              ("resize", "크기", "크기 변경  Ctrl+R", self.resize_dialog, "img"),
-             ("adjust", "보정", "밝기 · 대비 · 색상  Ctrl+E", self.adjust_dialog, "img"),
+             ("adjust", "보정", "이미지 보정  Ctrl+E\n빛 · 색 · 디테일 · 추천 보정 · 흰색 맞추기   (A = 자동 보정)", self.adjust_dialog, "img"),
              ("effects", "효과", "흑백 · 세피아 · 선명하게 · 노이즈 제거 …", self.effects_menu, "img"),
              ("decorate", "꾸미기", "글자 넣기 · 모자이크 · 테두리/액자 · 수평 맞추기", self.decorate_menu, "img")],
             [("upscale", "업스케일", "✨ 해상도 높이기 (AI · 클래식)  U", self.upscale_dialog, "img")],
@@ -808,9 +878,23 @@ class App:
         self._fill_filters(m)
         m.tk_popup(b.winfo_rootx(), b.winfo_rooty() + b.winfo_height())
 
+    def _typing(self):
+        try:
+            w = self.root.focus_get()
+            return w is not None and w.winfo_class() in ("Entry", "TEntry", "Spinbox", "TSpinbox", "TCombobox", "Text")
+        except (KeyError, tk.TclError):
+            return False
+
     def _bind_keys(self):
         r = self.root
-        b = r.bind
+
+        def b(seq, fn):  # 주소창 · 찾기 칸에 글자를 칠 때는 창 전체 단축키가 끼어들지 않게
+            def h(e, fn=fn):
+                if self._typing():
+                    return None
+                fn(e)
+                return "break" if seq.startswith("<Alt-") else None
+            r.bind(seq, h)
         b("<Right>", lambda e: self.next()); b("<Next>", lambda e: self.next())
         b("<space>", lambda e: self.next())
         b("<Left>", lambda e: self.prev()); b("<Prior>", lambda e: self.prev())
@@ -819,21 +903,42 @@ class App:
         b("<Down>", lambda e: self.show_tree and self._grid_move(self._grid_cols))
         b("<Home>", lambda e: self.goto(0)); b("<End>", lambda e: self.goto(len(self.files) - 1))
         b("<Control-o>", lambda e: self.open_dialog())
-        b("<Control-l>", lambda e: self._addr_focus())
-        b("<Alt-d>", lambda e: self._addr_focus())
         b("<Control-O>", lambda e: self.open_folder_dialog())
         b("<Control-s>", lambda e: self.save())
         b("<Control-S>", lambda e: self.save_as())
         b("<Control-z>", lambda e: self.do_undo())
         b("<Control-y>", lambda e: self.do_redo())
-        b("<Control-c>", lambda e: self.copy_image())
+        b("<Control-c>", lambda e: self.copy_files())
+        b("<Control-Alt-c>", lambda e: self.copy_visible())
+        b("<Control-Alt-C>", lambda e: self.copy_original())
+        b("<Control-Alt-s>", lambda e: self.save_visible())
+        b("<Control-Alt-p>", lambda e: self.copy_screen())
+        b("<Control-x>", lambda e: self.copy_files(cut=True))
         b("<Control-a>", lambda e: self.select_all())
+        b("<Control-C>", lambda e: self.copy_paths())          # Ctrl+Shift+C = 경로 복사 (Windows 11 과 같게)
+        b("<Control-N>", lambda e: self.new_folder())          # Ctrl+Shift+N = 새 폴더
+        b("<Control-n>", lambda e: self.new_window())
+        b("<Control-w>", lambda e: self.quit())
+        for k in ("<Control-l>", "<Alt-d>", "<Alt-D>", "<F4>"):
+            b(k, lambda e: self.focus_address())
+        for k in ("<Control-f>", "<F3>"):
+            b(k, lambda e: self.focus_find())
+        b("<Alt-Left>", lambda e: self.nav_back())
+        b("<Alt-Right>", lambda e: self.nav_forward())
+        b("<Alt-Up>", lambda e: self.go_up_any())
+        b("<Alt-Return>", lambda e: self.properties())
+        b("<Shift-Delete>", lambda e: self.delete_file(permanent=True))
+        b("<Shift-Right>", lambda e: self.show_tree and self._grid_move(1, True))
+        b("<Shift-Left>", lambda e: self.show_tree and self._grid_move(-1, True))
+        b("<Shift-Down>", lambda e: self.show_tree and self._grid_move(self._grid_cols, True))
+        b("<Shift-Up>", lambda e: self.show_tree and self._grid_move(-self._grid_cols, True))
         b("<Control-r>", lambda e: self.resize_dialog())
         b("<Control-e>", lambda e: self.adjust_dialog())
         b("<Control-p>", lambda e: self.print_images())
         b("<Control-v>", lambda e: self.paste_image())
         b("<Control-t>", lambda e: extras.text_dialog(self))
         b("m", lambda e: self.mosaic_mode()); b("M", lambda e: self.mosaic_mode())
+        b("a", lambda e: self.auto_correct()); b("A", lambda e: self.auto_correct())
         for k in ("plus", "equal", "KP_Add"):
             b(f"<{k}>", lambda e: self.zoom_by(1.25))
         for k in ("minus", "KP_Subtract"):
@@ -843,8 +948,12 @@ class App:
         b("<F11>", lambda e: self.toggle_fullscreen())
         b("<Return>", self._on_return)
         b("<Escape>", self._on_escape)
-        b("<F5>", lambda e: self.toggle_slideshow())
+        b("<F5>", lambda e: self.refresh() if self.show_tree else self.toggle_slideshow())  # 목록에선 새로 고침, 사진 보기에선 슬라이드쇼
         b("<F2>", lambda e: self.rename_file())
+        b("<Control-d>", lambda e: self.toggle_favorite())
+        b("<Control-A>", lambda e: alsee.screen_capture(self, "region"))       # Ctrl+Shift+A = 영역 캡처
+        b("<Control-P>", lambda e: alsee.screen_capture(self, "full"))         # Ctrl+Shift+P = 전체 화면 캡처
+        b("d", lambda e: alsee.draw_dialog(self)); b("D", lambda e: alsee.draw_dialog(self))
         b("<F1>", lambda e: self.help_dialog())
         b("<Delete>", lambda e: self.delete_file())
         for k, fn in (("r", self.rotate_right), ("l", self.rotate_left), ("h", self.flip_h),
@@ -873,13 +982,17 @@ class App:
             self.open_path(d)
 
     def _scan(self, folder):
+        q = self._filter.lower()
         try:
-            names = [n for n in os.listdir(folder) if os.path.splitext(n)[1].lower() in EXTS]
+            names = [n for n in os.listdir(folder) if os.path.splitext(n)[1].lower() in EXTS
+                     and (not q or q in n.lower())]
+            self._scan_mtime[os.path.normcase(folder)] = os.path.getmtime(folder)
         except OSError:
             names = []
         return self._sorted([os.path.join(folder, n) for n in names])
 
-    SORTS = [("name", "이름순"), ("date_new", "최근 날짜순"), ("date_old", "오래된 날짜순"),
+    SORTS = [("name", "이름순"), ("name_desc", "이름 거꾸로"), ("taken_old", "촬영 날짜순 (오래된 것부터)"),
+             ("taken_new", "촬영 날짜순 (최근 것부터)"), ("date_new", "수정 날짜순 (최근)"), ("date_old", "수정 날짜순 (오래된)"),
              ("size", "큰 파일순"), ("type", "형식순")]
 
     def _sorted(self, paths):
@@ -898,6 +1011,10 @@ class App:
             return sorted(paths, key=lambda p: os.path.getsize(p) if os.path.exists(p) else 0, reverse=True)
         if mode == "type":
             return sorted(paths, key=lambda p: (os.path.splitext(p)[1].lower(), natural_key(os.path.basename(p))))
+        if mode == "name_desc":
+            return sorted(paths, key=lambda p: natural_key(os.path.basename(p)), reverse=True)
+        if mode in ("taken_old", "taken_new"):
+            return sorted(paths, key=alsee.taken_date, reverse=mode == "taken_new")
         return sorted(paths, key=lambda p: natural_key(os.path.basename(p)))
 
     def set_sort(self, mode):
@@ -916,6 +1033,11 @@ class App:
 
     # ---------- 붙여넣기 ----------
     def paste_image(self):
+        paths, cut = fileclip.get_files() if fileclip else ([], False)
+        if paths:  # 탐색기나 포토뷰에서 복사 · 잘라낸 파일 → 지금 폴더로
+            folder = self.current_folder() if (self.files or self.show_tree or self._cur_folder) else ""
+            if folder and os.path.isdir(folder):
+                return self.paste_files_into(folder, paths, cut)
         try:
             from PIL import ImageGrab
             data = ImageGrab.grabclipboard()
@@ -973,6 +1095,9 @@ class App:
         A(m, "흐리게 (영역)", self.blur_mode, None, "effects")
         A(m, "테두리 · 액자...", lambda: extras.frame_dialog(self), None, "frame")
         A(m, "수평 맞추기 · 자유 회전...", lambda: extras.straighten_dialog(self), None, "level")
+        m.add_separator()
+        A(m, "그리기 · 도형 · 스티커 · 말풍선...", lambda: alsee.draw_dialog(self), "D", "decorate")
+        A(m, "워터마크 · 서명...", lambda: alsee.watermark_dialog(self), None, "text")
 
     def open_path(self, p):
         if not self.confirm_discard():
@@ -982,6 +1107,17 @@ class App:
             folder, target = p, None
         else:
             folder, target = os.path.dirname(p), os.path.normcase(p)
+        prev = self._cur_folder
+        if not prev or os.path.normcase(prev.rstrip("\\")) != os.path.normcase(folder.rstrip("\\")):
+            if prev and not self._hist_nav:
+                self._hist_back.append(prev)
+                del self._hist_back[:-50]
+                self._hist_fwd.clear()
+            self.sel.clear()
+            if self._filter:  # 다른 폴더로 가면 찾기는 지운다 (탐색기와 같게)
+                self._filter = ""
+                self.find_var.set("")
+        self._cur_folder = folder
         files = self._scan(folder)
         if target and not any(os.path.normcase(f) == target for f in files):
             files.append(p)
@@ -1082,6 +1218,8 @@ class App:
             return
         self.files = self._sorted([os.path.abspath(p) for p in paths])
         self.cfg["last_dir"] = os.path.dirname(self.files[0])
+        self._cur_folder = os.path.dirname(self.files[0])
+        self.sel.clear()
         self._rebuild_strip()
         self.load(0, ask=False)
         self.flash(f"{len(self.files)}개 파일을 열었습니다", 2500)
@@ -1396,7 +1534,7 @@ class App:
         cw, ch = c.winfo_width(), c.winfo_height()
         if not self.crop_rect:
             what = {"crop": "자를 영역", "mosaic": "모자이크할 영역", "blur": "흐리게 할 영역",
-                    "select": "복사 · 저장할 영역"}[self.sel_purpose]
+                    "redeye": "빨간 눈 주변", "select": "복사 · 저장할 영역"}[self.sel_purpose]
             c.create_text(cw // 2, 64, text=f"드래그해서 {what}을 선택하세요 · Enter 적용 · Esc 끝내기",
                           fill=HILITE, font=("Malgun Gothic", 11, "bold"))
             return
@@ -1458,6 +1596,18 @@ class App:
 
     def _press(self, e):
         self.canvas.focus_set()
+        if getattr(self, "_pick_cb", None) and self.img is not None:  # 보정 창의 흰색 맞추기 스포이드
+            ix, iy = self._canvas_to_img(e.x, e.y, clamp=False)
+            if not (0 <= ix < self.img.width and 0 <= iy < self.img.height):
+                return self.flash("사진 안에서 흰색이나 회색이어야 할 곳을 클릭하세요")
+            cb, self._pick_cb = self._pick_cb, None
+            self.canvas.configure(cursor="arrow")
+            ix, iy = int(min(self.img.width - 1, ix)), int(min(self.img.height - 1, iy))
+            r = max(2, min(self.img.size) // 200)
+            box = (max(0, ix - r), max(0, iy - r), min(self.img.width, ix + r + 1), min(self.img.height, iy + r + 1))
+            a = np.asarray(self.img.convert("RGB").crop(box), dtype=np.float32).reshape(-1, 3).mean(axis=0) / 255
+            cb(a)
+            return
         if self.show_tree:
             hit = self._grid_hit(e.x, e.y)
             if hit and hit[0] == "dir":
@@ -1466,13 +1616,30 @@ class App:
                 self.render()
                 return
             i = hit[1] if hit else None
-            if i is not None and self.grid_dir_sel is not None:
+            if i is None:  # 빈 곳 클릭 = 선택 풀기
+                self._drag = None
+                if self.sel:
+                    self.sel.clear()
+                    self._sel_changed()
+                return
+            if self.grid_dir_sel is not None:
                 self.grid_dir_sel = None
                 if i == self.index:
                     self.render()
-            if i is not None and i != self.index:
+            self._drag = ("out", e.x, e.y, i)
+            if self._select_click(i, e):
+                return
+            if self.files[i] in self.sel and len(self.sel) > 1:
+                self._pending_single = i  # 끌면 고른 사진 전부, 그냥 떼면 이 한 장
+                return
+            if self.sel:
+                self.sel.clear()
+                self._draw_strip_sel()
+            self._anchor = i
+            if i != self.index:
                 self.load(i)
-            self._drag = ("out", e.x, e.y, i) if i is not None else None
+            else:
+                self.render()
             return
         if self.view_n > 1:
             i = self._cell_at(e.x, e.y)
@@ -1500,7 +1667,8 @@ class App:
         if self._drag[0] == "out":
             _, sx, sy, i = self._drag
             if abs(e.x - sx) + abs(e.y - sy) > 10:
-                self._drag_out([i])
+                self._pending_single = None
+                self._drag_out(self._drag_idxs(i))
             return
         if self._drag[0] == "pan" and not (0 <= e.x < self.canvas.winfo_width()
                                            and 0 <= e.y < self.canvas.winfo_height()):
@@ -1519,6 +1687,16 @@ class App:
             self.render()
 
     def _release(self, e):
+        ps, self._pending_single = self._pending_single, None
+        if ps is not None and self._drag and self._drag[0] == "out" and ps < len(self.files):
+            self.sel.clear()
+            self._anchor = ps
+            self._draw_strip_sel()
+            if ps != self.index:
+                self.load(ps)
+            else:
+                self.render()
+                self.update_status()
         was_pan = self._dragging()
         self._drag = None
         self.canvas.configure(cursor="crosshair" if self.crop_mode else "arrow")
@@ -1531,10 +1709,61 @@ class App:
             self.render()  # 고품질로 다시 그리기
 
     def _context_menu(self, e):
-        if self.img is None:
-            return
-        m = tk.Menu(self.root, tearoff=0)
         A = self._add
+        hit = self._grid_hit(e.x, e.y) if self.show_tree else None
+        if self.show_tree and hit and hit[0] == "dir":  # 폴더 칸
+            d = self._grid_dirs[1][hit[1]]
+            self.grid_dir_sel = hit[1]
+            self.render()
+            m = tk.Menu(self.root, tearoff=0)
+            A(m, "열기", lambda: self._grid_open_dir(hit[1]), "Enter", "folder")
+            A(m, "이 폴더에 붙여넣기", lambda: self._paste_into(d), None, "paste")
+            A(m, "경로 복사", lambda: self._copy_text(os.path.normpath(d)), None, "copy")
+            A(m, "탐색기에서 열기", lambda: os.startfile(d), None, "reveal")
+            A(m, "속성 (Windows)", lambda: self.properties(d), None, "info")
+            return m.tk_popup(e.x_root, e.y_root)
+        if self.show_tree and hit and hit[0] == "img":  # 사진 칸: 고른 무리 밖이면 그 한 장만 고르기
+            i = hit[1]
+            self.grid_dir_sel = None
+            if self.files[i] not in self.sel:
+                if self.sel:
+                    self.sel.clear()
+                    self._draw_strip_sel()
+                if i != self.index:
+                    self.load(i)
+                else:
+                    self.render()
+        elif self.show_tree or self.img is None:  # 빈 곳
+            m = tk.Menu(self.root, tearoff=0)
+            A(m, "붙여넣기", self.paste_image, "Ctrl+V", "paste")
+            A(m, "새 폴더...", self.new_folder, "Ctrl+Shift+N", "folder")
+            if self.files:
+                A(m, "모두 선택", self.select_all, "Ctrl+A", "_blank")
+            A(m, "새로 고침", self.refresh, "F5", "_blank")
+            if self.current_folder():
+                m.add_separator()
+                A(m, "탐색기에서 이 폴더 열기", lambda: os.startfile(self.current_folder()), None, "reveal")
+                A(m, "폴더 경로 복사", lambda: self._copy_text(os.path.normpath(self.current_folder())), None, "copy")
+            return m.tk_popup(e.x_root, e.y_root)
+        m = tk.Menu(self.root, tearoff=0)
+        if len(self.sel) > 1:  # 여러 장: 파일 다루기만
+            m.add_command(label=f"  ✔ {len(self.sel)}장 선택됨", state="disabled")
+            m.add_separator()
+            A(m, "복사", self.copy_files, "Ctrl+C", "copy")
+            A(m, "잘라내기", lambda: self.copy_files(cut=True), "Ctrl+X", "_blank")
+            self._add_transfer_menus(m)
+            A(m, "경로 복사", self.copy_paths, "Ctrl+Shift+C", "copy")
+            A(m, "인쇄...", self.print_images, "Ctrl+P", "print")
+            m.add_separator()
+            A(m, "이름 한꺼번에 바꾸기...", lambda: alsee.rename_dialog(self), "F2", "rename")
+            A(m, "사진 합치기 · 콜라주...", lambda: alsee.combine_dialog(self), None, "frame")
+            A(m, "GIF 움짤 만들기...", lambda: alsee.gif_dialog(self), None, "slides")
+            A(m, "워터마크 넣어 저장...", lambda: alsee.watermark_dialog(self), None, "text")
+            A(m, "촬영 날짜별 폴더로 정리...", lambda: alsee.organize_dialog(self), None, "folder")
+            A(m, "일괄 변환 · 크기 줄이기...", lambda: extras.batch_dialog(self), None, "batch")
+            m.add_separator()
+            A(m, "휴지통으로 삭제", self.delete_file, "Delete", "delete")
+            return m.tk_popup(e.x_root, e.y_root)
         A(m, "업스케일 (해상도 높이기)...", self.upscale_dialog, "U", "upscale")
         m.add_separator()
         A(m, "보정...", self.adjust_dialog, "Ctrl+E", "adjust")
@@ -1546,21 +1775,40 @@ class App:
         m.add_cascade(label="꾸미기", menu=dm, image=self.ic_menu["decorate"], compound="left")
         A(m, "자르기", self.toggle_crop, "C", "crop")
         A(m, "영역 선택 → 복사 · 저장", lambda: (self._start_select(), self.render()), "Ctrl+드래그", "crop")
-        A(m, "전체 선택", self.select_all, "Ctrl+A", "crop")
+        A(m, "전체 선택", self.select_area_all, "Ctrl+A", "crop")
         A(m, "크기 변경...", self.resize_dialog, "Ctrl+R", "resize")
         A(m, "왼쪽으로 회전", self.rotate_left, "L", "rot_l")
         A(m, "오른쪽으로 회전", self.rotate_right, "R", "rot_r")
         m.add_separator()
-        A(m, "이미지 복사", self.copy_image, "Ctrl+C", "copy")
+        A(m, "복사 (파일 · 이미지)", self.copy_files, "Ctrl+C", "copy")
+        A(m, "잘라내기", lambda: self.copy_files(cut=True), "Ctrl+X", "_blank")
+        A(m, "붙여넣기", self.paste_image, "Ctrl+V", "paste")
+        self._add_transfer_menus(m)
+        A(m, "경로 복사", self.copy_paths, "Ctrl+Shift+C", "copy")
+        m.add_separator()
         A(m, "다른 이름으로 저장...", self.save_as, "Ctrl+Shift+S", "save_as")
+        self._capture_cascade(m)
         A(m, "인쇄...", self.print_images, "Ctrl+P", "print")
         A(m, "바탕화면 배경으로 설정", lambda: extras.set_wallpaper(self), None, "wallpaper")
         A(m, "다른 앱으로 열기...", lambda: extras.open_with(self), None, "openwith")
         A(m, "탐색기에서 보기", self.reveal, None, "reveal")
         A(m, "파일 정보", self.info_dialog, "I", "info")
+        A(m, "속성 (Windows)", self.properties, "Alt+Enter", "info")
+        A(m, "이름 바꾸기...", self.rename_file, "F2", "rename")
         m.add_separator()
         A(m, "휴지통으로 삭제", self.delete_file, "Delete", "delete")
         m.tk_popup(e.x_root, e.y_root)
+
+    def _copy_text(self, t):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(t)
+        self.flash("경로를 복사했습니다")
+
+    def _paste_into(self, folder):
+        paths, cut = fileclip.get_files() if fileclip else ([], False)
+        if not paths:
+            return self.flash("클립보드에 복사한 파일이 없습니다")
+        self._transfer([p for p in paths if os.path.exists(p)], folder, cut, clip=True)
 
     def _compare_on(self, e):
         if self.undo and not self.compare:
@@ -1632,6 +1880,10 @@ class App:
         else:
             self.st_left.configure(text="")
             self.st_right.configure(text="")
+        if len(self.sel) > 1 and not msg:
+            self.st_left.configure(text=f"✔ {len(self.sel)}장 선택    Ctrl+C 복사 · Ctrl+X 잘라내기 · Delete 삭제 · "
+                                        f"끌어서 다른 곳에 놓기 · Esc 선택 풀기")
+        self._addr_update()
         self._update_tool_states()
         title = APP_NAME
         if self.path:
@@ -1704,15 +1956,808 @@ class App:
         self.apply_edit(lambda im: im.transpose(Image.FLIP_TOP_BOTTOM), "상하 반전")
 
     def copy_image(self):
-        if self.img is None:
+        self.copy_files()
+
+    # ---------- 파일 복사 · 잘라내기 · 붙여넣기 · 옮기기 ----------
+    def _hwnd(self):
+        try:
+            return ctypes.windll.user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+        except Exception:
+            return 0
+
+    def _sel_indices(self):
+        if self.sel:
+            return [i for i, f in enumerate(self.files) if f in self.sel]
+        return [self.index] if 0 <= self.index < len(self.files) else []
+
+    def selected_paths(self):
+        return [self.files[i] for i in self._sel_indices()]
+
+    def copy_files(self, cut=False):
+        """Ctrl+C: 파일을 클립보드에 (탐색기 · 다른 폴더에 붙여넣기 → 파일, 카톡 · 그림판 → 그림)"""
+        if not cut and not self.show_tree and self.crop_mode and self.sel_purpose == "select" and self.crop_rect:
+            return self.sel_copy(visible=False)  # 사진에서 드래그로 고른 영역
+        idxs = self._sel_indices()
+        if cut:
+            paths = [self.files[i] for i in idxs]
+            if not paths:
+                return self.flash("잘라낼 파일이 없습니다")
+            if self.dirty and self.path in paths:
+                return messagebox.showinfo(
+                    APP_NAME, "편집 중인 사진입니다.\n먼저 저장(Ctrl+S)하거나 편집을 취소(Ctrl+Z)한 뒤 잘라내세요.")
+        else:
+            paths = self._drag_paths(idxs or [None])
+        if not paths:
+            return self.flash("복사할 사진이 없습니다")
+        img = self.img if (len(paths) == 1 and not cut and self.img is not None) else None
+        try:
+            if fileclip:
+                fileclip.put_files(paths, cut=cut, image=img)
+            elif self.img is not None:
+                copy_to_clipboard(self.img)
+        except Exception as ex:
+            return messagebox.showerror(APP_NAME, f"복사 실패: {ex}")
+        n = len(paths)
+        what = f"{n}개 파일을" if n > 1 else f"'{os.path.basename(paths[0])}' 을(를)"
+        self.flash(f"{what} {'잘라냈습니다' if cut else '복사했습니다'} — 다른 폴더나 탐색기에서 Ctrl+V", 3500)
+
+    # ---------- 도구 (알씨 같은 기능) ----------
+    def _fill_tools(self, m):
+        A = self._add
+        A(m, "이름 한꺼번에 바꾸기...", lambda: alsee.rename_dialog(self), "F2 (여러 장)", "rename")
+        A(m, "이름 바꾸기 되돌리기", lambda: alsee.rename_undo(self), None, "undo")
+        m.add_separator()
+        A(m, "사진 합치기 · 콜라주...", lambda: alsee.combine_dialog(self), None, "frame")
+        A(m, "GIF 움짤 만들기...", lambda: alsee.gif_dialog(self), None, "slides")
+        A(m, "그리기 · 도형 · 스티커 · 말풍선...", lambda: alsee.draw_dialog(self), "D", "decorate")
+        A(m, "워터마크 · 서명...", lambda: alsee.watermark_dialog(self), None, "text")
+        A(m, "일괄 변환 · 크기 줄이기...", lambda: extras.batch_dialog(self), None, "batch")
+        m.add_separator()
+        A(m, "촬영 날짜별 폴더로 정리...", lambda: alsee.organize_dialog(self), None, "folder")
+        A(m, "중복 · 비슷한 사진 찾기...", lambda: alsee.duplicates_dialog(self, EXTS), None, "compare")
+        A(m, "자세한 촬영 정보 (EXIF · 지도)...", lambda: alsee.exif_dialog(self), None, "info")
+        m.add_separator()
+        A(m, "화면 캡처 — 영역 지정", lambda: alsee.screen_capture(self, "region"), "Ctrl+Shift+A", "crop")
+        A(m, "화면 캡처 — 전체 화면", lambda: alsee.screen_capture(self, "full"), "Ctrl+Shift+P", "fullscreen")
+        A(m, "화면 캡처 — 3초 뒤 전체 화면", lambda: alsee.screen_capture(self, "full", 3), None, "fullscreen")
+
+    def show_generated(self, im, label="새 그림"):
+        """캡처 등으로 만든 그림을 저장 전 상태로 보여 준다 (Ctrl+S 로 저장)"""
+        if not self.confirm_discard():
             return
-        if self.crop_mode and self.sel_purpose == "select" and self.crop_rect:
-            return self.sel_copy(visible=False)
+        try:
+            copy_to_clipboard(im)
+        except Exception:
+            pass
+        if self.show_tree:
+            self.toggle_tree()
+        self._ensure_single()
+        self.files, self.index, self.path = [], -1, None
+        self.sel = set()
+        self.meta = {"format": label, "orig_size": im.size, "orig_mode": im.mode}
+        self.img = normalize(im)
+        self.undo.clear(); self.redo.clear()
+        self.dirty = True
+        self.fit = True
+        self.crop_mode, self.crop_rect = False, None
+        self._rebuild_strip()
+        self.render()
+        self.update_status()
+        self.flash(f"{label}: {im.width}×{im.height} — 클립보드에도 복사했어요. Ctrl+S 로 저장", 4000)
+
+    def recycle_paths(self, paths):
+        paths = [p for p in paths if os.path.exists(p)]
+        if not paths:
+            return
+        if self.dirty and self.path in paths:
+            self.dirty = False
+        send_to_recycle_bin(paths)
+        self.sel -= set(paths)
+        self.refresh(quiet=True)
+
+    # 즐겨찾기 폴더
+    def toggle_favorite(self, folder=None):
+        folder = folder or self.current_folder()
+        if not folder:
+            return
+        favs = self.cfg.setdefault("favorites", [])
+        nf = os.path.normcase(os.path.abspath(folder))
+        hit = [p for p in favs if os.path.normcase(os.path.abspath(p)) == nf]
+        if hit:
+            for p in hit:
+                favs.remove(p)
+            self.flash(f"즐겨찾기에서 뺐습니다: {os.path.basename(folder.rstrip(chr(92))) or folder}")
+        else:
+            favs.append(os.path.normpath(folder))
+            self.flash(f"★ 즐겨찾기에 넣었습니다: {os.path.basename(folder.rstrip(chr(92))) or folder}  (Ctrl+D)")
+        self._tree_reload_roots()
+
+    def _tree_reload_roots(self):
+        t = getattr(self, "tree", None)
+        if t is None:
+            return
+        for iid in t.get_children(""):
+            t.delete(iid)
+        self._tree_paths = {}
+        for label, path in self._tree_roots():
+            self._tree_add("", label, path)
+        if self.current_folder():
+            try:
+                self._tree_reveal(self.current_folder())
+            except Exception:
+                pass
+
+    def _fill_favorites(self):
+        m = self.fav_menu
+        m.delete(0, "end")
+        cur = self.current_folder()
+        favs = self.cfg.get("favorites", [])
+        on = cur and any(os.path.normcase(os.path.abspath(p)) == os.path.normcase(os.path.abspath(cur)) for p in favs)
+        self._add(m, "이 폴더 즐겨찾기에서 빼기" if on else "★ 이 폴더를 즐겨찾기에 넣기", self.toggle_favorite, "Ctrl+D", "folder")
+        if favs:
+            m.add_separator()
+        for p in favs:
+            name = os.path.basename(p.rstrip("\\")) or p
+            m.add_command(label=f"  ★ {name}", command=lambda p=p: self.open_path(p) if os.path.isdir(p) else self.flash("폴더가 없습니다"),
+                          accelerator=p if len(p) < 50 else "…" + p[-48:])
+        if favs:
+            m.add_separator()
+            dm = tk.Menu(m, tearoff=0)
+            for p in favs:
+                dm.add_command(label=p, command=lambda p=p: self.toggle_favorite(p))
+            m.add_cascade(label="즐겨찾기 빼기", menu=dm)
+
+    # ---------- 보이는 대로 복사 · 저장 · 캡처 ----------
+    def _visible_box(self):
+        """사진 보기에서 지금 화면에 보이는 부분을 원본(편집 반영) 픽셀 좌표로"""
+        if self.img is None or self.show_tree:
+            return None
+        W, H = self.img.size
+        if self.view_n > 1:
+            return (0, 0, W, H)
+        c = self.canvas
+        cw, ch = max(1, c.winfo_width()), max(1, c.winfo_height())
+        iw, ih = W, H
+        if self.preview_src is not None and self.preview_scale and not self.compare:
+            iw = max(1, round(self.preview_src.width / self.preview_scale))
+            ih = max(1, round(self.preview_src.height / self.preview_scale))
+        z = max(1e-9, self.zoom)
+        x0, y0 = max(0.0, -self.ox / z), max(0.0, -self.oy / z)
+        x1, y1 = min(iw, (cw - self.ox) / z), min(ih, (ch - self.oy) / z)
+        fx, fy = W / iw, H / ih
+        box = (max(0, int(x0 * fx)), max(0, int(y0 * fy)),
+               min(W, int(round(x1 * fx))), min(H, int(round(y1 * fy))))
+        if box[2] - box[0] < 1 or box[3] - box[1] < 1:
+            return None
+        return box
+
+    def _visible_image(self):
+        box = self._visible_box()
+        if box is None:
+            self.flash("사진을 크게 보는 중에만 쓸 수 있습니다" if self.show_tree else "보이는 사진이 없습니다")
+            return None, None
+        return self.img.crop(box), box
+
+    def _screen_image(self):
+        """사진 창에 보이는 그대로 (확대 배율 · 격자 · 여러 장 보기 포함) 화면 픽셀로"""
+        from PIL import ImageGrab
+        c = self.canvas
+        self.root.update()
+        x, y = c.winfo_rootx(), c.winfo_rooty()
+        return ImageGrab.grab(bbox=(x, y, x + c.winfo_width(), y + c.winfo_height()), all_screens=True)
+
+    def copy_visible(self):
+        im, box = self._visible_image()
+        if im is None:
+            return
+        try:
+            copy_to_clipboard(im)
+        except Exception as ex:
+            return messagebox.showerror(APP_NAME, f"복사 실패: {ex}")
+        full = box == (0, 0) + self.img.size
+        self.flash(f"{'사진 전체' if full else '보이는 부분'}을 원본 화질로 복사했습니다 ({im.width}×{im.height}) — 카톡 · 그림판 등에 Ctrl+V", 3500)
+
+    def copy_original(self):
+        if self.img is None:
+            return self.flash("복사할 사진이 없습니다")
         try:
             copy_to_clipboard(self.img)
-            self.flash("클립보드에 복사했습니다")
         except Exception as ex:
-            messagebox.showerror(APP_NAME, f"복사 실패: {ex}")
+            return messagebox.showerror(APP_NAME, f"복사 실패: {ex}")
+        self.flash(f"사진 전체를 원본 크기로 복사했습니다 ({self.img.width}×{self.img.height})", 3000)
+
+    def copy_screen(self):
+        def go():
+            try:
+                im = self._screen_image()
+                copy_to_clipboard(im)
+            except Exception as ex:
+                return messagebox.showerror(APP_NAME, f"캡처 실패: {ex}")
+            self.flash(f"화면에 보이는 그대로 복사했습니다 ({im.width}×{im.height})", 3000)
+        self.root.after(150, go)  # 메뉴가 닫힌 뒤 찍기
+
+    def _ask_image_path(self, title, suffix, default_ext=None):
+        base, ext = os.path.splitext(os.path.basename(self.path or "image.png"))
+        ext = default_ext or ext or ".png"
+        types = [("JPEG", "*.jpg"), ("PNG", "*.png"), ("WebP", "*.webp"), ("BMP", "*.bmp"),
+                 ("TIFF", "*.tif"), ("모든 파일", "*.*")]
+        if ext.lower() == ".png":
+            types.insert(0, types.pop(1))
+        p = filedialog.asksaveasfilename(title=title, initialfile=base + suffix + ext,
+                                         initialdir=os.path.dirname(self.path) if self.path else self.current_folder(),
+                                         defaultextension=ext, filetypes=types)
+        if not p:
+            return None
+        if os.path.splitext(p)[1].lower() in (".jpg", ".jpeg", ".webp", ".jfif", ".jpe"):
+            q = simpledialog.askinteger(APP_NAME, "화질 (1~100)", initialvalue=self.cfg.get("jpeg_quality", 95),
+                                        minvalue=1, maxvalue=100, parent=self.root)
+            if q is None:
+                return None
+            self.cfg["jpeg_quality"] = q
+        return p
+
+    def _save_extra(self, im, p, meta=True):
+        """현재 사진은 그대로 두고 새 파일로만 저장"""
+        try:
+            self._write(p, img=im, meta=meta)
+        except Exception as ex:
+            messagebox.showerror(APP_NAME, f"저장 실패: {ex}")
+            return False
+        if self.current_folder() and os.path.normcase(os.path.dirname(os.path.abspath(p))) == \
+                os.path.normcase(os.path.abspath(self.current_folder())):
+            self.refresh(quiet=True)
+        self.flash(f"저장했습니다: {os.path.basename(p)} ({im.width}×{im.height})", 3000)
+        return True
+
+    def save_visible(self):
+        im, box = self._visible_image()
+        if im is None:
+            return
+        p = self._ask_image_path("보이는 부분 저장 (원본 화질)", "_보이는부분")
+        if p:
+            self._save_extra(im, p)
+
+    def save_screen(self):
+        if self.img is None and not self.show_tree:
+            return self.flash("보이는 사진이 없습니다")
+        try:
+            im = self._screen_image()
+        except Exception as ex:
+            return messagebox.showerror(APP_NAME, f"캡처 실패: {ex}")
+        p = self._ask_image_path("화면 그대로 저장", "_화면", ".png")
+        if p:
+            self._save_extra(im, p, meta=False)
+
+    def save_screen_later(self):
+        self.root.after(150, self.save_screen)
+
+    def crop_to_visible(self):
+        box = self._visible_box()
+        if box is None:
+            return self.flash("사진을 크게 보는 중에만 쓸 수 있습니다")
+        if box == (0, 0) + self.img.size:
+            return self.flash("사진 전체가 보이고 있습니다 — 확대한 뒤 쓰세요")
+        self.apply_edit(lambda im: im.crop(box), "보이는 부분으로 자르기")
+
+    def _fill_capture(self, m):
+        A = self._add
+        A(m, "보이는 부분 복사 (원본 화질)", self.copy_visible, "Ctrl+Alt+C", "copy")
+        A(m, "보이는 부분 저장 (원본 화질)...", self.save_visible, "Ctrl+Alt+S", "save_as")
+        m.add_separator()
+        A(m, "사진 전체 복사 (원본 크기)", self.copy_original, "Ctrl+Shift+Alt+C", "copy")
+        A(m, "다른 이름으로 저장 (원본 크기)...", self.save_as, "Ctrl+Shift+S", "save_as")
+        m.add_separator()
+        A(m, "화면 그대로 캡처 → 복사", self.copy_screen, "Ctrl+Alt+P", "copy")
+        A(m, "화면 그대로 캡처 → 저장...", self.save_screen_later, None, "save_as")
+        m.add_separator()
+        A(m, "보이는 부분으로 자르기", self.crop_to_visible, None, "crop")
+
+    def _capture_cascade(self, parent):
+        cm = tk.Menu(parent, tearoff=0)
+        self._fill_capture(cm)
+        parent.add_cascade(label="보이는 대로 복사 · 저장", menu=cm, image=self.ic_menu["copy"], compound="left")
+
+    def copy_paths(self):
+        paths = [os.path.normpath(p) for p in self.selected_paths()] or (
+            [os.path.normpath(self.current_folder())] if self.current_folder() else [])
+        if not paths:
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append("\r\n".join(paths))
+        self.flash("경로를 복사했습니다" if len(paths) == 1 else f"경로 {len(paths)}개를 복사했습니다")
+
+    def paste_files_into(self, folder, paths, move=False):
+        srcs = [p for p in paths if os.path.exists(p)]
+        if not srcs:
+            return self.flash("붙여넣을 파일을 찾을 수 없습니다 (옮겨졌거나 지워졌어요)")
+        nf = os.path.normcase(os.path.abspath(folder))
+        if move and all(os.path.normcase(os.path.dirname(os.path.abspath(p))) == nf for p in srcs):
+            return self.flash("이미 이 폴더에 있는 파일입니다")
+        self._transfer(srcs, folder, move, clip=True)
+
+    def _transfer(self, srcs, folder, move, clip=False):
+        if not fileclip:
+            return messagebox.showerror(APP_NAME, "파일 복사 기능을 쓸 수 없습니다 (pywin32 필요)")
+        try:
+            new = fileclip.transfer(srcs, folder, move=move, hwnd=self._hwnd())
+        except Exception as ex:
+            return messagebox.showerror(APP_NAME, str(ex))
+        if move and clip:
+            fileclip.clear_if_ours(srcs)
+        self._after_transfer(srcs, folder, move, new)
+
+    def _after_transfer(self, srcs, folder, move, new):
+        nc = os.path.normcase
+        here_dir = self.current_folder()
+        here = bool(here_dir) and nc(os.path.abspath(folder)) == nc(os.path.abspath(here_dir))
+        self._grid_dirs = (None, [])
+        for p in list(srcs) + list(new):
+            self._gthumb.pop(p, None)
+        gone = {nc(os.path.abspath(p)) for p in srcs if not os.path.exists(p)}
+        cur = self.path
+        if here:
+            files = self._scan(folder)
+        else:
+            files = [f for f in self.files if nc(f) not in gone]
+        if cur and self.dirty and cur not in files and os.path.exists(cur):
+            files.append(cur)
+        self.files = files
+        self._rebuild_strip()
+        newset = {nc(p) for p in new}
+        new_imgs = [f for f in self.files if nc(f) in newset]
+        target = -1
+        if here and new_imgs:
+            self.sel = set(new_imgs) if len(new_imgs) > 1 else set()
+            target = self.files.index(new_imgs[0])
+        elif cur in self.files:
+            target = self.files.index(cur)
+        elif self.files:
+            target = max(0, min(self.index, len(self.files) - 1))
+        if cur in self.files:
+            self.index = self.files.index(cur)
+        if not self.files:
+            self.img, self.path, self.index = None, None, -1
+            self.render()
+            self.update_status("폴더에 이미지가 더 없습니다")
+        elif target != self.index or cur not in self.files:
+            self.load(target, ask=cur in self.files)
+        else:
+            self.render()
+            self.update_status()
+        if self.show_tree and target >= 0:
+            self._grid_see(target)
+            self.render()
+        n = len(new) or len(srcs)
+        dest = os.path.basename(os.path.abspath(folder).rstrip("\\")) or folder
+        self.flash(f"{n}개를 '{dest}' {'(으)로 옮겼습니다' if move else '에 복사했습니다'}", 3500)
+
+    def _add_transfer_menus(self, m):
+        for move, label in ((False, "다른 폴더로 복사"), (True, "다른 폴더로 이동")):
+            sm = tk.Menu(m, tearoff=0)
+            sm.configure(postcommand=lambda sm=sm, mv=move: self._fill_transfer(sm, mv))
+            m.add_cascade(label=label, menu=sm, image=self.ic_menu["copy" if not move else "folder"],
+                          compound="left")
+
+    def _fill_transfer(self, m, move):
+        m.delete(0, "end")
+        m.add_command(label="폴더 고르기...", command=lambda: self.transfer_to(move))
+        recent = [d for d in self.cfg.get("recent_dest", []) if os.path.isdir(d)][:8]
+        if recent:
+            m.add_separator()
+            for d in recent:
+                m.add_command(label=d, command=lambda d=d: self.transfer_to(move, d))
+
+    def transfer_to(self, move, dest=None):
+        paths = self.selected_paths()
+        if not paths:
+            return self.flash("먼저 사진을 고르세요")
+        if self.dirty and self.path in paths and not self.confirm_discard():
+            return
+        if dest is None:
+            recent = self.cfg.get("recent_dest") or []
+            dest = filedialog.askdirectory(
+                title=f"{len(paths)}개 파일을 {'옮길' if move else '복사할'} 폴더",
+                initialdir=(recent[0] if recent and os.path.isdir(recent[0]) else self.current_folder()) or None)
+            if not dest:
+                return
+        dest = os.path.abspath(dest)
+        rest = [d for d in self.cfg.get("recent_dest", []) if os.path.normcase(d) != os.path.normcase(dest)]
+        self.cfg["recent_dest"] = [dest] + rest[:7]
+        if move and all(os.path.normcase(os.path.dirname(p)) == os.path.normcase(dest) for p in paths):
+            return self.flash("이미 그 폴더에 있습니다")
+        self._transfer(paths, dest, move)
+
+    def new_folder(self):
+        folder = self.current_folder()
+        if not folder or not os.path.isdir(folder):
+            return self.flash("먼저 폴더를 여세요")
+        name = simpledialog.askstring(APP_NAME, "새 폴더 이름", initialvalue="새 폴더", parent=self.root)
+        if not name or not name.strip():
+            return
+        name = name.strip()
+        if re.search(r'[\\/:*?"<>|]', name):
+            return messagebox.showwarning(APP_NAME, '폴더 이름에는 \\ / : * ? " < > | 를 쓸 수 없습니다')
+        p, k = os.path.join(folder, name), 2
+        while os.path.exists(p):
+            p, k = os.path.join(folder, f"{name} ({k})"), k + 1
+        try:
+            os.mkdir(p)
+        except OSError as ex:
+            return messagebox.showerror(APP_NAME, f"폴더를 만들지 못했습니다: {ex}")
+        self._grid_dirs = (None, [])
+        if not self.show_tree:
+            self.toggle_tree()
+        dirs = self._grid_subdirs()
+        self.grid_dir_sel = next((i for i, d in enumerate(dirs) if os.path.normcase(d) == os.path.normcase(p)), None)
+        self.render()
+        self.flash(f"'{os.path.basename(p)}' 폴더를 만들었습니다 — 더블클릭으로 열기", 3000)
+
+    def new_window(self):
+        target = self.path or self.current_folder() or ""
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable]
+        else:
+            exe = sys.executable
+            w = os.path.join(os.path.dirname(exe), "pythonw.exe")
+            cmd = [w if os.path.exists(w) else exe, os.path.abspath(__file__)]
+        if target:
+            cmd.append(target)
+        try:
+            subprocess.Popen(cmd, close_fds=True)
+        except OSError as ex:
+            messagebox.showerror(APP_NAME, f"새 창을 열지 못했습니다: {ex}")
+
+    def properties(self, path=None):
+        p = path or self.path or self.current_folder()
+        if not p or not os.path.exists(p):
+            return
+        try:
+            from win32com.shell import shell, shellcon
+            shell.ShellExecuteEx(fMask=shellcon.SEE_MASK_INVOKEIDLIST, lpVerb="properties",
+                                 lpFile=os.path.normpath(p), nShow=1, hwnd=self._hwnd())
+        except Exception as ex:
+            messagebox.showerror(APP_NAME, f"속성을 열지 못했습니다: {ex}")
+
+    def refresh(self, quiet=False):
+        folder = self.current_folder()
+        if not folder or not os.path.isdir(folder):
+            return
+        cur = self.path
+        self._grid_dirs = (None, [])
+        if not quiet:
+            self._gthumb.clear()
+        files = self._scan(folder)
+        if cur and self.dirty and cur not in files and os.path.exists(cur):
+            files.append(cur)
+        self.files = files
+        self._rebuild_strip()
+        if cur in files:
+            self.index = files.index(cur)
+            self.render()
+            self.update_status()
+        elif files:
+            self.load(min(max(0, self.index), len(files) - 1), ask=False)
+        else:
+            self.img, self.path, self.index = None, None, -1
+            self.render()
+            self.update_status("이미지가 없는 폴더입니다")
+        if not quiet:
+            self.flash("새로 고침")
+
+    def _maybe_refresh(self):
+        """창으로 돌아왔을 때 탐색기 등에서 폴더 내용이 바뀌었으면 조용히 새로 고침"""
+        folder = self.current_folder()
+        if not folder or self.dirty or not (self.files or self.show_tree):
+            return
+        try:
+            mt = os.path.getmtime(folder)
+        except OSError:
+            return
+        old = self._scan_mtime.get(os.path.normcase(folder))
+        if old is not None and mt != old:
+            self.refresh(quiet=True)
+
+    # ---------- 여러 장 선택 (Shift · Ctrl 클릭) ----------
+    def _select_click(self, i, e):
+        """Shift / Ctrl 클릭 처리. 처리했으면 True"""
+        shift, ctrl = bool(e.state & 0x1), bool(e.state & 0x4)
+        if not (shift or ctrl) or not (0 <= i < len(self.files)):
+            return False
+        if shift:
+            a = self._anchor if self._anchor is not None and self._anchor < len(self.files) else max(0, self.index)
+            lo, hi = sorted((a, i))
+            rng = set(self.files[lo:hi + 1])
+            self.sel = (self.sel | rng) if ctrl else rng
+        else:
+            if not self.sel and 0 <= self.index < len(self.files):
+                self.sel.add(self.files[self.index])
+            p = self.files[i]
+            if p in self.sel:
+                self.sel.discard(p)
+            else:
+                self.sel.add(p)
+            self._anchor = i
+        if i != self.index and (self.files[i] in self.sel or not self.sel):
+            self.load(i)
+        self._sel_changed()
+        return True
+
+    def _sel_changed(self):
+        if len(self.sel) == 1:
+            p = next(iter(self.sel))
+            self.sel.clear()
+            if p in self.files and p != self.path:
+                self.load(self.files.index(p))
+        self._draw_strip_sel()
+        self.render()
+        self.update_status()
+
+    def select_all(self):
+        if not self.show_tree and self.img is not None:
+            return self.select_area_all()
+        if not self.files:
+            return
+        self.sel = set(self.files) if len(self.files) > 1 else set()
+        self._anchor = 0
+        self._sel_changed()
+
+    def _drag_idxs(self, i):
+        if i is not None and 0 <= i < len(self.files) and self.files[i] in self.sel:
+            return self._sel_indices()
+        return [i]
+
+    def _draw_strip_sel(self):
+        s = self.strip
+        s.delete("msel")
+        for i in (self._sel_indices() if self.sel else ()):
+            x = i * TILE_W + 7
+            s.create_rectangle(x - 2, 4, x + THUMB + 2, 8 + THUMB, outline="#b9a6f7", width=2, tags=("msel",))
+            s.create_oval(x + 3, 9, x + 17, 23, fill=ACCENT, outline="white", tags=("msel",))
+            s.create_text(x + 10, 16, text="✓", fill="white", font=("Segoe UI Symbol", 7, "bold"), tags=("msel",))
+        s.tag_raise("hl")
+
+    # ---------- 뒤로 · 앞으로 (마우스 측면 버튼 · Alt+←/→) ----------
+    def nav_back(self):
+        if self.fullscreen:
+            return self.toggle_fullscreen()
+        if self.crop_mode:
+            return self._end_selection()
+        if not self.show_tree:  # 사진 크게 보기 → 썸네일 목록으로
+            return self.toggle_tree()
+        if self._hist_back:
+            target = self._hist_back.pop()
+            cur = self.current_folder()
+            if cur:
+                self._hist_fwd.append(cur)
+            return self._go_hist(target)
+        self.go_up()
+
+    def nav_forward(self):
+        if self.fullscreen or not self.show_tree:
+            return
+        if self._hist_fwd:
+            target = self._hist_fwd.pop()
+            cur = self.current_folder()
+            if cur:
+                self._hist_back.append(cur)
+            return self._go_hist(target)
+        if self.img is not None and self.grid_dir_sel is None:  # 목록 → 고른 사진 크게
+            self.toggle_tree()
+
+    # 마우스 측면 버튼: 사진 보기(전체 화면 포함)에서는 이전·다음 사진, 목록에서는 뒤로·앞으로
+    def side_back(self):
+        if self.crop_mode:
+            return self._end_selection()
+        if self.fullscreen or not self.show_tree:
+            return self.prev()
+        self.nav_back()
+
+    def side_forward(self):
+        if self.crop_mode:
+            return self._end_selection()
+        if self.fullscreen or not self.show_tree:
+            return self.next()
+        self.nav_forward()
+
+    def _go_hist(self, folder):
+        if not os.path.isdir(folder):
+            return self.flash("그 폴더가 더 이상 없습니다")
+        self._hist_nav = True
+        try:
+            self.open_path(folder)
+        finally:
+            self._hist_nav = False
+
+    def go_up_any(self):
+        if not self.show_tree:
+            self.toggle_tree()
+        self.go_up()
+
+    # ---------- 주소창 · 찾기 ----------
+    def _build_addrbar(self):
+        bar = self.addr = tk.Frame(self.root, bg=PANEL)
+        inner = tk.Frame(bar, bg=PANEL)
+        inner.pack(fill="x", padx=8, pady=(0, 6))
+
+        def navbtn(text, cmd, tip):
+            lb = tk.Label(inner, text=text, bg=PANEL, fg=FG, font=("Segoe UI Symbol", 12), padx=8, cursor="hand2")
+            lb.pack(side="left", padx=1)
+            lb.bind("<Button-1>", lambda e: cmd())
+            lb.bind("<Enter>", lambda e: (lb.configure(bg=HOVER_BG), self.tooltip.schedule(lb, tip)))
+            lb.bind("<Leave>", lambda e: (lb.configure(bg=PANEL), self.tooltip.cancel()))
+            return lb
+        navbtn("←", self.nav_back, "뒤로  Alt+← · 마우스 뒤로 버튼")
+        navbtn("→", self.nav_forward, "앞으로  Alt+→ · 마우스 앞으로 버튼")
+        navbtn("↑", self.go_up_any, "위 폴더  Alt+↑")
+
+        def entry_box(parent, var, **kw):
+            box = tk.Frame(parent, bg=PANEL2, highlightthickness=1, highlightbackground=PANEL2)
+            ent = tk.Entry(box, textvariable=var, relief="flat", bg=PANEL2, fg=FG, insertbackground=FG,
+                           font=("Malgun Gothic", 10), selectbackground="#cdbdfa", selectforeground=FG, **kw)
+
+            def fin(e):
+                box.configure(highlightbackground=ACCENT, bg="white")
+                ent.configure(bg="white")
+                for w in box.winfo_children():
+                    if isinstance(w, tk.Label):
+                        w.configure(bg="white")
+                ent.after_idle(lambda: ent.select_range(0, "end"))
+
+            def fout(e):
+                box.configure(highlightbackground=PANEL2, bg=PANEL2)
+                ent.configure(bg=PANEL2)
+                for w in box.winfo_children():
+                    if isinstance(w, tk.Label):
+                        w.configure(bg=PANEL2)
+            ent.bind("<FocusIn>", fin, add="+")
+            ent.bind("<FocusOut>", fout, add="+")
+            ent.bind("<Control-a>", lambda e: (ent.select_range(0, "end"), ent.icursor("end"), "break")[-1])
+            return box, ent
+
+        # 찾기 (오른쪽)
+        self.find_var = tk.StringVar()
+        fbox, fe = entry_box(inner, self.find_var, width=20)
+        fbox.pack(side="right", padx=(6, 0))
+        tk.Label(fbox, text="🔍", bg=PANEL2, font=("Segoe UI Emoji", 9)).pack(side="left", padx=(6, 0))
+        fe.pack(side="left", ipady=3, padx=(2, 4))
+        fx = tk.Label(fbox, text="✕", bg=PANEL2, fg=FG_DIM, cursor="hand2", font=("Malgun Gothic", 9))
+        fx.bind("<Button-1>", lambda e: (self.find_var.set(""), self._apply_filter(), self.canvas.focus_set()))
+        ph = tk.Label(fbox, text="이 폴더에서 찾기  Ctrl+F", bg=PANEL2, fg=FG_DIM, font=("Malgun Gothic", 9),
+                      cursor="xterm")
+        ph.bind("<Button-1>", lambda e: fe.focus_set())
+        self.find_entry = fe
+
+        def find_ui(*_):
+            has = bool(self.find_var.get())
+            try:
+                focused = self.root.focus_get() is fe
+            except (KeyError, tk.TclError):
+                focused = False
+            if has or focused:
+                ph.place_forget()
+            else:
+                ph.place(in_=fe, x=2, rely=0.5, anchor="w")
+            if has:
+                fx.pack(side="left", padx=(0, 6))
+            else:
+                fx.pack_forget()
+        self._find_job = None
+        self.find_var.trace_add("write", lambda *a: (find_ui(), self._find_changed()))
+        fe.bind("<FocusIn>", lambda e: find_ui(), add="+")
+        fe.bind("<FocusOut>", lambda e: find_ui(), add="+")
+        fe.bind("<Escape>", lambda e: (self.find_var.set(""), self._apply_filter(), self.canvas.focus_set()))
+        fe.bind("<Return>", lambda e: (self._apply_filter(), self.canvas.focus_set()))
+        fe.bind("<Down>", lambda e: (self._apply_filter(), self.canvas.focus_set()))
+        self.root.after_idle(find_ui)
+
+        # 주소 (가운데, 남는 폭 전부)
+        self.addr_var = tk.StringVar()
+        abox, ae = entry_box(inner, self.addr_var)
+        abox.pack(side="left", fill="x", expand=True, padx=(6, 0))
+        tk.Label(abox, text="📁", bg=PANEL2, font=("Segoe UI Emoji", 9)).pack(side="left", padx=(6, 0))
+        cp = tk.Label(abox, text="복사", bg=PANEL2, fg=ACCENT, cursor="hand2", font=("Malgun Gothic", 9, "bold"),
+                      padx=8)
+        cp.pack(side="right")
+        ae.pack(side="left", fill="x", expand=True, ipady=3, padx=(2, 4))
+        cp.bind("<Button-1>", lambda e: self._addr_copy())
+        cp.bind("<Enter>", lambda e: self.tooltip.schedule(cp, "이 경로를 클립보드에 복사"))
+        cp.bind("<Leave>", lambda e: self.tooltip.cancel())
+        self.addr_entry = ae
+        ae.bind("<Return>", lambda e: self._addr_go())
+        ae.bind("<Escape>", lambda e: (self._addr_update(force=True), self.canvas.focus_set()))
+        ae.bind("<FocusOut>", lambda e: self._addr_update(force=True), add="+")
+
+    def _addr_update(self, force=False):
+        if not hasattr(self, "addr_var"):
+            return
+        try:
+            if not force and self.root.focus_get() is self.addr_entry:
+                return  # 입력 중에는 건드리지 않는다
+        except (KeyError, tk.TclError):
+            pass
+        folder = self.current_folder()
+        t = os.path.normpath(self.path) if (self.path and self.files) else (os.path.normpath(folder) if folder else "")
+        if self.addr_var.get() != t:
+            self.addr_var.set(t)
+
+    def _addr_copy(self):
+        t = self.addr_var.get().strip()
+        if t:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(t)
+            self.flash("경로를 복사했습니다")
+
+    def focus_address(self):
+        if self.fullscreen:
+            self.toggle_fullscreen()
+        self.addr_entry.focus_set()
+        self.addr_entry.select_range(0, "end")
+
+    def focus_find(self):
+        if self.fullscreen:
+            self.toggle_fullscreen()
+        self.find_entry.focus_set()
+
+    def _addr_go(self):
+        raw = self.addr_var.get().strip().strip('"').strip()
+        if not raw:
+            return
+        p = os.path.expandvars(os.path.expanduser(raw))
+        if len(p) == 2 and p[1] == ":":
+            p += "\\"
+        if os.path.isdir(p) or os.path.isfile(p):
+            if os.path.isfile(p) and os.path.splitext(p)[1].lower() not in EXTS:
+                return self.flash("사진 파일이 아닙니다")
+            self.canvas.focus_set()
+            self.open_path(p)
+            self._addr_update(force=True)
+            return
+        if not any(ch in p for ch in "\\/:"):  # 경로가 아니면 이 폴더에서 이름 찾기
+            self.canvas.focus_set()
+            self._addr_update(force=True)
+            self.find_var.set(raw)
+            return self._apply_filter()
+        self.flash(f"찾을 수 없는 경로입니다: {raw}", 3000)
+
+    def _find_changed(self):
+        if self._find_job:
+            self.root.after_cancel(self._find_job)
+        self._find_job = self.root.after(250, self._apply_filter)
+
+    def _apply_filter(self):
+        if self._find_job:
+            self.root.after_cancel(self._find_job)
+        self._find_job = None
+        q = self.find_var.get().strip()
+        if q == self._filter:
+            return
+        folder = self.current_folder()
+        if not folder or not os.path.isdir(folder):
+            return
+        self._filter = q
+        cur = self.path
+        if q and not self.show_tree:
+            self.toggle_tree()
+        files = self._scan(folder)
+        if cur and self.dirty and cur not in files:
+            files.append(cur)
+        self.files = files
+        self.sel.clear()
+        self.grid_top = 0
+        self.grid_dir_sel = None
+        self._rebuild_strip()
+        if cur in files:
+            self.index = files.index(cur)
+            self.render()
+            self.update_status()
+        elif files:
+            self.load(0, ask=False)
+        else:
+            self.img, self.path, self.index = None, None, -1
+            self.render()
+            self.update_status()
+        if q:
+            self.flash(f"'{q}' 이(가) 들어간 사진 {len(files)}장", 2500)
 
     # ---------- 자르기 ----------
     def toggle_crop(self, purpose="crop"):
@@ -1747,6 +2792,8 @@ class App:
             self.crop_mode = False
             self.canvas.configure(cursor="arrow")
             self.apply_edit(lambda im: im.crop(box), "자르기")
+        elif purpose == "redeye":
+            self.apply_edit(lambda im: correct.red_eye(im, box), "적목 제거")
         elif purpose == "mosaic":  # 여러 곳을 이어서 가릴 수 있게 모드 유지
             self.apply_edit(lambda im: extras.mosaic(im, box), "모자이크")
         else:
@@ -1764,8 +2811,8 @@ class App:
         self._selbar_built_for = None
         return True
 
-    def select_all(self):
-        """Ctrl+A: 사진 전체 선택"""
+    def select_area_all(self):
+        """사진 보기에서 Ctrl+A: 사진 전체를 영역으로 선택"""
         if self.img is None or self.show_tree:
             return
         if not (self.crop_mode and self.sel_purpose == "select"):
@@ -1874,7 +2921,7 @@ class App:
             return
         bar = tk.Frame(self.canvas, bg=PANEL, padx=8, pady=6, highlightthickness=1,
                        highlightbackground=PANEL2)
-        title = {"crop": "✂ 자르기", "mosaic": "▦ 모자이크", "blur": "◌ 흐리게",
+        title = {"crop": "✂ 자르기", "mosaic": "▦ 모자이크", "blur": "◌ 흐리게", "redeye": "👁 적목 제거",
                  "select": "⬚ 영역 선택"}[self.sel_purpose]
         tk.Label(bar, text=title, bg=PANEL, fg=FG, font=("Malgun Gothic", 10, "bold")).pack(side="left", padx=(2, 10))
 
@@ -1890,7 +2937,7 @@ class App:
                 chip(t, lambda r=r: self._set_ratio(r), on=(self.crop_ratio == r))
             tk.Frame(bar, bg=PANEL2, width=2).pack(side="left", fill="y", padx=8)
         if self.sel_purpose == "select":
-            chip("전체  Ctrl+A", self.select_all)
+            chip("전체  Ctrl+A", self.select_area_all)
             tk.Frame(bar, bg=PANEL2, width=2).pack(side="left", fill="y", padx=6)
             tk.Label(bar, text="원본 크기", bg=PANEL, fg=FG_DIM, font=("Malgun Gothic", 9)).pack(side="left", padx=(2, 2))
             chip("복사  Ctrl+C", lambda: self.sel_copy(False), accent=True)
@@ -1926,6 +2973,12 @@ class App:
             self.stop_slideshow()
         elif self.fullscreen:
             self.toggle_fullscreen()
+        elif self.sel:
+            self.sel.clear()
+            self._sel_changed()
+        elif self._filter:
+            self.find_var.set("")
+            self._apply_filter()
         elif self.show_tree:
             self.toggle_tree()
 
@@ -1936,6 +2989,7 @@ class App:
         d.configure(bg=PANEL)
         d.transient(self.root)
         d.resizable(False, False)
+        tk.Frame(d, bg="#b9a6f7", height=5).pack(fill="x")   # 상큼한 위쪽 띠
         f = ttk.Frame(d, padding=16)
         f.pack(fill="both", expand=True)
         return d, f
@@ -2005,66 +3059,207 @@ class App:
         self._center(d)
 
     # ---------- 보정 ----------
-    def adjust_dialog(self):
+    def adjust_dialog(self, preset=None):
+        """✨ 이미지 보정: 빛 · 색 · 디테일 슬라이더, 추천 보정, 히스토그램, 흰색 맞추기 스포이드"""
         if self.img is None:
             return
-        d, f = self._dialog("밝기 · 대비 · 색상 보정")
+        self._ensure_single()
+        d, f = self._dialog("✨ 이미지 보정")
+        sc = self.ui_scale
         proxy = self.img
-        if max(proxy.size) > 1800:
+        if max(proxy.size) > 1400:
             proxy = self.img.copy()
-            proxy.thumbnail((1800, 1800), Image.BILINEAR)
-        specs = [("bright", "밝기", 0.2, 2.0, 1.0), ("contrast", "대비", 0.2, 2.0, 1.0),
-                 ("sat", "채도", 0.0, 2.5, 1.0), ("gamma", "감마(중간톤)", 0.3, 2.5, 1.0),
-                 ("temp", "색온도 (차갑게 ↔ 따뜻하게)", -100, 100, 0), ("sharp", "선명도", 0.0, 3.0, 1.0)]
+            proxy.thumbnail((1400, 1400), Image.BILINEAR)
         vars_ = {}
+        labels = {}
         job = [None]
+        hist_img = [None]
+        busy = [False]
 
         def params():
-            return {k: v.get() for k, v in vars_.items()}
+            out = {}
+            for k, v in vars_.items():
+                try:
+                    out[k] = float(v.get())
+                except (tk.TclError, ValueError):
+                    out[k] = 0.0
+            return out
 
         def update(*_):
             if job[0]:
                 d.after_cancel(job[0])
-            job[0] = d.after(60, do_preview)
+            job[0] = d.after(90, do_preview)
 
         def do_preview():
             job[0] = None
-            self.preview_src = adjust_image(proxy, params())
+            p = params()
+            try:
+                out = correct.apply(proxy, p)
+            except Exception as ex:
+                self.flash(f"보정 미리보기 실패: {ex}")
+                return
+            self.preview_src = None if correct.is_neutral(p) else out
             self.render()
+            hist_img[0] = ImageTk.PhotoImage(correct.histogram(out, round(300 * sc), round(78 * sc)))
+            hist.delete("all")
+            hist.create_image(0, 0, image=hist_img[0], anchor="nw")
 
-        for i, (k, label, lo, hi, dv) in enumerate(specs):
-            v = tk.DoubleVar(value=dv)
-            vars_[k] = v
-            ttk.Label(f, text=label).grid(row=i, column=0, sticky="w", pady=3)
-            ttk.Scale(f, from_=lo, to=hi, variable=v, length=280, command=update).grid(row=i, column=1, padx=8)
-            lbl = ttk.Label(f, width=6, style="Dim.TLabel")
-            lbl.grid(row=i, column=2)
-            v.trace_add("write", lambda *a, v=v, lbl=lbl, k=k: lbl.configure(
-                text=f"{v.get():+.0f}" if k == "temp" else f"{v.get() * 100:.0f}%"))
-            v.set(dv)
+        # ── 위: 추천 보정 ──
+        top = tk.Frame(f, bg=PANEL)
+        top.pack(fill="x")
+        tk.Label(top, text="추천 보정", bg=PANEL, fg=ACCENT, font=("Malgun Gothic", 10, "bold")).pack(anchor="w")
+        chips = tk.Frame(top, bg=PANEL)
+        chips.pack(fill="x", pady=(4, 8))
 
-        def reset():
-            for k, label, lo, hi, dv in specs:
-                vars_[k].set(dv)
+        def set_values(vals):
+            for k, v in vars_.items():
+                v.set(correct.NEUTRAL[k])
+            for k, v in (vals or {}).items():
+                if k in vars_:
+                    vars_[k].set(v)
             update()
 
+        def use_preset(name, vals):
+            if vals is None:  # ✨ 자동
+                vals = correct.auto_params(self.img)
+            set_values(vals)
+            for n, c in chip_w.items():
+                c.configure(bg=ACTIVE_BG if n == name else PANEL2, fg=ACCENT if n == name else FG)
+
+        chip_w = {}
+        for i, (name, vals) in enumerate(correct.PRESETS):
+            c = tk.Label(chips, text=name, bg=PANEL2, fg=FG, padx=10, pady=4, cursor="hand2",
+                         font=("Malgun Gothic", 9, "bold" if name.startswith("✨") else "normal"))
+            c.grid(row=i // 7, column=i % 7, padx=2, pady=2, sticky="ew")
+            c.bind("<Button-1>", lambda e, n=name, v=vals: use_preset(n, v))
+            c.bind("<Enter>", lambda e, c=c: c.configure(bg=HOVER_BG) if c.cget("bg") == PANEL2 else None)
+            c.bind("<Leave>", lambda e, c=c: c.configure(bg=PANEL2) if c.cget("bg") == HOVER_BG else None)
+            chip_w[name] = c
+
+        # ── 가운데: 탭(빛 · 색 · 디테일) + 히스토그램 ──
+        mid = tk.Frame(f, bg=PANEL)
+        mid.pack(fill="both", expand=True)
+        st = ttk.Style(d)
+        st.configure("Cor.TNotebook", background=PANEL, borderwidth=0, tabmargins=(0, 0, 0, 0))
+        st.configure("Cor.TNotebook.Tab", background=PANEL2, foreground=FG, padding=(16, 6),
+                     font=("Malgun Gothic", 10, "bold"), borderwidth=0)
+        st.map("Cor.TNotebook.Tab", background=[("selected", ACCENT)], foreground=[("selected", "white")])
+        nb = ttk.Notebook(mid, style="Cor.TNotebook")
+        nb.pack(side="left", fill="both", expand=True)
+
+        def fmt(k, v):
+            if k == "exposure":
+                return f"{v:+.2f} EV"
+            return f"{v:+.0f}" if k not in ("sharpen", "denoise", "fade") else f"{v:.0f}"
+
+        for title, items in correct.GROUPS:
+            page = ttk.Frame(nb, padding=(10, 10))
+            nb.add(page, text=title)
+            for r, (k, label, lo, hi) in enumerate(items):
+                v = tk.DoubleVar(value=correct.NEUTRAL[k])
+                vars_[k] = v
+                lb = ttk.Label(page, text=label, cursor="hand2")
+                lb.grid(row=r, column=0, sticky="w", pady=4)
+                lb.bind("<Double-Button-1>", lambda e, k=k: (vars_[k].set(correct.NEUTRAL[k]), update()))
+                ttk.Scale(page, from_=lo, to=hi, variable=v, length=round(250 * sc),
+                          command=update).grid(row=r, column=1, padx=8)
+                val = ttk.Label(page, width=8, style="Dim.TLabel")
+                val.grid(row=r, column=2, sticky="w")
+                labels[k] = val
+                v.trace_add("write", lambda *a, k=k, v=v, val=val: val.configure(text=fmt(k, v.get())))
+                val.configure(text=fmt(k, v.get()))
+            ttk.Label(page, text="이름을 더블클릭하면 그 항목만 0으로", style="Dim.TLabel",
+                      font=("Malgun Gothic", 8)).grid(row=len(items), column=0, columnspan=3, sticky="w", pady=(6, 0))
+
+        side = tk.Frame(mid, bg=PANEL)
+        side.pack(side="right", fill="y", padx=(12, 0))
+        tk.Label(side, text="히스토그램", bg=PANEL, fg=FG_DIM, font=("Malgun Gothic", 9)).pack(anchor="w")
+        hist = tk.Canvas(side, width=round(300 * sc), height=round(78 * sc), bg="#f8f5ff",
+                         highlightthickness=1, highlightbackground=PANEL2)
+        hist.pack(pady=(2, 10))
+
+        def pick_white():
+            def got(rgb):
+                t, m = correct.neutral_from_sample(rgb)
+                vars_["temp"].set(round(t))
+                vars_["tint"].set(round(m))
+                nb.select(1)
+                update()
+                try:
+                    d.grab_set()
+                except tk.TclError:
+                    pass
+            self._pick_cb = got
+            self.canvas.configure(cursor="tcross")
+            d.grab_release()
+            self.flash("사진에서 흰색이나 회색이어야 할 곳을 클릭하세요", 3500)
+
+        ttk.Button(side, text="🎯 흰색 맞추기 (스포이드)", command=pick_white).pack(fill="x")
+        tk.Label(side, text="흰 벽 · 회색 물건을 찍으면\n색 틀어짐을 바로잡습니다", bg=PANEL, fg=FG_DIM,
+                 font=("Malgun Gothic", 8), justify="left").pack(anchor="w", pady=(2, 10))
+        hold = tk.Label(side, text="👁 누르고 있으면 원본", bg=PANEL2, fg=FG, pady=6, cursor="hand2",
+                        font=("Malgun Gothic", 9, "bold"))
+        hold.pack(fill="x")
+        saved = [None]
+
+        def show_orig(on):
+            if on:
+                saved[0] = self.preview_src
+                self.preview_src = None
+            else:
+                self.preview_src = saved[0]
+            self.render()
+        hold.bind("<ButtonPress-1>", lambda e: show_orig(True))
+        hold.bind("<ButtonRelease-1>", lambda e: show_orig(False))
+
+        # ── 아래: 버튼 ──
         def close(apply):
+            if job[0]:
+                d.after_cancel(job[0])
             p = params()
+            self._pick_cb = None
+            self.canvas.configure(cursor="arrow")
             self.preview_src = None
+            self.cfg["last_adjust"] = p
             d.destroy()
-            if apply:
-                self.apply_edit(lambda im: adjust_image(im, p), "색상 보정")
+            if apply and not correct.is_neutral(p):
+                self.apply_edit(lambda im: correct.apply(im, p), "이미지 보정")
             else:
                 self.render()
+
         bf = ttk.Frame(f)
-        bf.grid(row=len(specs), column=0, columnspan=3, sticky="ew", pady=(12, 0))
-        ttk.Button(bf, text="초기화", command=reset).pack(side="left")
+        bf.pack(fill="x", pady=(12, 0))
+        ttk.Button(bf, text="모두 0으로", command=lambda: use_preset("원본", {})).pack(side="left")
+        last = self.cfg.get("last_adjust")
+        if last and not correct.is_neutral(last):
+            ttk.Button(bf, text="지난번 보정 다시", command=lambda: set_values(last)).pack(side="left", padx=6)
         ttk.Button(bf, text="취소", command=lambda: close(False)).pack(side="right", padx=4)
         ttk.Button(bf, text="적용", style="Accent.TButton", command=lambda: close(True)).pack(side="right")
         d.protocol("WM_DELETE_WINDOW", lambda: close(False))
         d.bind("<Return>", lambda e: close(True))
         d.bind("<Escape>", lambda e: close(False))
         self._center(d)
+        # 보정 창이 사진을 가리지 않게 오른쪽 아래로
+        d.update_idletasks()
+        x = self.root.winfo_rootx() + self.root.winfo_width() - d.winfo_width() - 20
+        y = self.root.winfo_rooty() + self.root.winfo_height() - d.winfo_height() - 60
+        d.geometry(f"+{max(0, x)}+{max(0, y)}")
+        if preset:
+            for name, vals in correct.PRESETS:
+                if name == preset:
+                    use_preset(name, vals)
+        else:
+            do_preview()
+
+    def auto_correct(self):
+        """✨ 한 번에 자동 보정"""
+        if self.img is None:
+            return
+        p = correct.auto_params(self.img)
+        self.apply_edit(lambda im: correct.apply(im, p), "자동 보정")
+
+    def red_eye_mode(self):
+        self.toggle_crop("redeye")
 
     # ---------- 업스케일 ----------
     def open_model_dir(self):
@@ -2247,7 +3442,7 @@ class App:
         self._center(d)
 
     # ---------- 저장 ----------
-    def _write(self, path, fmt=None, img=None):
+    def _write(self, path, fmt=None, img=None, meta=True):
         ext = os.path.splitext(path)[1].lower()
         img = self.img if img is None else img
         kw = {}
@@ -2263,7 +3458,7 @@ class App:
             kw["quality"] = q
             if fmt == "JPEG":
                 kw["subsampling"] = 0 if q >= 90 else 2
-        if fmt in ("JPEG", "PNG", "WEBP", "TIFF"):
+        if meta and fmt in ("JPEG", "PNG", "WEBP", "TIFF"):
             exif = self.meta.get("exif")
             if exif is not None and len(exif):
                 try:
@@ -2336,6 +3531,8 @@ class App:
 
     # ---------- 파일 관리 ----------
     def rename_file(self):
+        if len(self.sel) > 1:
+            return alsee.rename_dialog(self)
         if not self.path:
             return
         old = os.path.basename(self.path)
@@ -2353,21 +3550,47 @@ class App:
         self.path = dst
         self.update_status()
 
-    def delete_file(self):
-        if not self.path or not os.path.exists(self.path):
+    def delete_file(self, permanent=False):
+        paths = [p for p in self.selected_paths() if os.path.exists(p)]
+        if not paths:
             return
         self.stop_slideshow()
-        if not messagebox.askyesno(APP_NAME, f"휴지통으로 보낼까요?\n{os.path.basename(self.path)}"):
+        n = len(paths)
+        what = f"{n}개 파일을" if n > 1 else f"'{os.path.basename(paths[0])}' 을(를)"
+        if permanent:
+            ok = messagebox.askyesno(APP_NAME, f"{what} 영구 삭제할까요?\n휴지통을 거치지 않아 되돌릴 수 없습니다.")
+        else:
+            ok = messagebox.askyesno(APP_NAME, f"{what} 휴지통으로 보낼까요?")
+        if not ok:
             return
+        err = None
         try:
-            send_to_recycle_bin(self.path)
+            if permanent:
+                for p in paths:
+                    os.remove(p)
+            else:
+                send_to_recycle_bin(paths)
         except Exception as ex:
-            return messagebox.showerror(APP_NAME, str(ex))
-        del self.files[self.index]
-        self.dirty = False
+            err = str(ex)
+        nc = os.path.normcase
+        gone = {nc(p) for p in paths if not os.path.exists(p)}
+        if self.path and nc(self.path) in gone:
+            self.dirty = False
+        for p in paths:
+            self._gthumb.pop(p, None)
+        old = self.index
+        cur = self.path
+        self.files = [f for f in self.files if nc(f) not in gone]
+        self.sel.clear()
         self._rebuild_strip()
-        if self.files:
-            self.load(min(self.index, len(self.files) - 1), ask=False)
+        if err:
+            messagebox.showerror(APP_NAME, err)
+        if self.files and cur in self.files:
+            self.index = self.files.index(cur)
+            self.render()
+            self.update_status()
+        elif self.files:
+            self.load(min(max(0, old), len(self.files) - 1), ask=False)
         else:
             self.img, self.path = None, None
             self.render()
@@ -2412,7 +3635,16 @@ class App:
         for i, (k, v) in enumerate(rows):
             ttk.Label(f, text=k, style="Dim.TLabel").grid(row=i, column=0, sticky="nw", padx=(0, 12), pady=2)
             ttk.Label(f, text=v, wraplength=420).grid(row=i, column=1, sticky="w", pady=2)
-        ttk.Button(f, text="닫기", command=d.destroy).grid(row=len(rows), column=1, sticky="e", pady=(10, 0))
+        gps = alsee.gps_of(self.path)
+        if gps:
+            rows_n = len(rows)
+            ttk.Label(f, text="촬영 위치", style="Dim.TLabel").grid(row=rows_n, column=0, sticky="nw", padx=(0, 12), pady=2)
+            ttk.Label(f, text=f"📍 {gps[0]}, {gps[1]}").grid(row=rows_n, column=1, sticky="w", pady=2)
+            rows.append(("", ""))
+        bf = ttk.Frame(f)
+        bf.grid(row=len(rows), column=0, columnspan=2, sticky="e", pady=(10, 0))
+        ttk.Button(bf, text="닫기", command=d.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(bf, text="자세히 (EXIF 전체 · 지도)", command=lambda: (d.destroy(), alsee.exif_dialog(self))).pack(side="right")
         d.bind("<Escape>", lambda e: d.destroy())
         d.bind("<Return>", lambda e: d.destroy())
         self._center(d)
@@ -2430,18 +3662,39 @@ class App:
             self.flash("업데이트 확인 중...", 3000)
 
         def work():
-            res, err = None, None
+            res, err, mine = None, None, []
             try:
                 m = updater.check()
                 if m:
-                    res = updater.install(m)
+                    mine = updater.local_edits(m) if hasattr(updater, "local_edits") else []
+                    if mine:
+                        res = m  # 이 PC에서 고친 파일이 있으면 바로 덮어쓰지 않고 물어본다
+                    else:
+                        res = updater.install(m)
             except Exception as ex:
                 err = ex
-            self.root.after(0, lambda: self._update_done(res, err, silent))
+            self.root.after(0, lambda: self._update_done(res, err, silent, mine))
         threading.Thread(target=work, daemon=True).start()
 
-    def _update_done(self, manifest, err, silent):
+    def _update_conflict(self, manifest, mine):
+        names = ", ".join(mine[:6]) + (" …" if len(mine) > 6 else "")
+        if not messagebox.askyesno(
+                APP_NAME, f"GitHub 에 새 버전({manifest.get('version')})이 있지만, 이 PC에서 고친 파일이 있습니다:\n{names}\n\n"
+                          "업데이트하면 이 PC에서 고친 내용이 GitHub 버전으로 바뀝니다.\n그래도 업데이트할까요?",
+                icon="warning", default="no"):
+            return
+        try:
+            updater.install(manifest)
+        except Exception as ex:
+            return messagebox.showerror(APP_NAME, f"업데이트하지 못했습니다.\n{ex}")
+        self._update_done(manifest, None, False)
+
+    def _update_done(self, manifest, err, silent, mine=None):
         self._updating = False
+        if err is None and manifest and mine:
+            if silent:
+                return self.flash("GitHub 에 새 버전이 있습니다 — 이 PC에서 고친 파일이 있어 자동으로 바꾸지 않았어요 (도움말 → 업데이트 확인)", 6000)
+            return self._update_conflict(manifest, mine)
         if err is not None:
             if not silent:
                 messagebox.showerror(APP_NAME, f"업데이트하지 못했습니다.\n{err}")
@@ -2485,8 +3738,22 @@ class App:
                 ("Enter / F11", "전체 화면"), ("더블클릭 / F", "폴더 트리 + 썸네일 모아보기"), ("F5", "슬라이드쇼"), ("T", "썸네일 띠"),
                 ("U", "✨ 업스케일"), ("B (누르고 있기)", "편집 전과 비교"),
                 ("C → 드래그 → Enter", "자르기"), ("L / R", "왼쪽 · 오른쪽 회전"), ("H / V", "좌우 · 상하 반전"),
-                ("Ctrl+E", "밝기·대비·색상"), ("Ctrl+R", "크기 변경"), ("Ctrl+Z / Ctrl+Y", "실행 취소 · 다시"),
-                ("Ctrl+C / Ctrl+V", "이미지 복사 · 붙여넣기"), ("Ctrl+S / Ctrl+Shift+S", "저장 · 다른 이름 저장"),
+                ("Ctrl+E / A", "이미지 보정 · 자동 보정"), ("Ctrl+R", "크기 변경"), ("Ctrl+Z / Ctrl+Y", "실행 취소 · 다시"),
+                ("Ctrl+C / X / V", "파일 복사 · 잘라내기 · 붙여넣기 (탐색기와 주고받기)"),
+                ("Ctrl+Alt+C / S", "보이는 부분 복사 · 저장 (원본 화질)"),
+                ("Ctrl+Shift+Alt+C", "사진 전체를 원본 크기로 복사"),
+                ("Ctrl+Alt+P", "화면에 보이는 그대로 캡처해 복사"),
+                ("Ctrl+Shift+A / P", "화면 캡처 (영역 지정 / 전체 화면)"),
+                ("D", "그리기 · 도형 · 스티커 · 말풍선"),
+                ("Ctrl+D", "이 폴더 즐겨찾기 넣기 · 빼기"),
+                ("F2 (여러 장 선택)", "이름 한꺼번에 바꾸기"),
+                ("Shift / Ctrl + 클릭", "여러 장 고르기 · Ctrl+A 모두"),
+                ("Alt+← / → / ↑", "뒤로 · 앞으로 · 위 폴더"),
+                ("마우스 측면 버튼", "사진 보기: 이전 · 다음 사진 / 목록: 뒤로 · 앞으로"),
+                ("Ctrl+L / Ctrl+F", "주소창 · 이 폴더에서 찾기"),
+                ("F5", "목록에서 새로 고침 · 사진 보기에서 슬라이드쇼"),
+                ("Shift+Delete", "영구 삭제"), ("Alt+Enter", "Windows 속성"),
+                ("Ctrl+Shift+C / N", "경로 복사 · 새 폴더"), ("Ctrl+S / Ctrl+Shift+S", "저장 · 다른 이름 저장"),
                 ("Ctrl+P", "인쇄"), ("Ctrl+T", "글자 넣기"), ("M → 드래그 → Enter", "모자이크 (여러 곳 연속 가능)"),
                 ("꾸미기 메뉴", "테두리·액자 · 수평 맞추기 · 흐리게"),
                 ("파일 메뉴", "일괄 변환 · 바탕화면 배경 · 다른 앱으로 열기"),
@@ -2504,7 +3771,7 @@ class App:
         self.root.attributes("-fullscreen", self.fullscreen)
         if self.fullscreen:
             self.root.config(menu="")
-            for w in (self.toolbar, self.status, self.strip_frame, self.tree_frame, self.addr_frame):
+            for w in (self.toolbar, self.addr, self.status, self.strip_frame, self.tree_frame):
                 w.pack_forget()
             self.canvas.configure(bg="black")
         else:
@@ -2516,16 +3783,15 @@ class App:
 
     def _relayout(self):
         """툴바 · 상태바 · 썸네일 띠 · 폴더 트리 · 캔버스를 순서대로 다시 배치"""
-        for w in (self.toolbar, self.status, self.strip_frame, self.tree_frame, self.addr_frame,
-                  self.canvas):
+        for w in (self.toolbar, self.addr, self.status, self.strip_frame, self.tree_frame, self.canvas):
             w.pack_forget()
         self.toolbar.pack(side="top", fill="x")
+        self.addr.pack(side="top", fill="x")
         self.status.pack(side="bottom", fill="x")
         if self.show_strip and not self.show_tree:  # 모아보기 중에는 썸네일 띠가 필요 없음
             self.strip_frame.pack(side="bottom", fill="x")
         if self.show_tree:
             self.tree_frame.pack(side="left", fill="y")
-            self.addr_frame.pack(side="top", fill="x")
         self.canvas.pack(side="top", fill="both", expand=True)
 
     def toggle_strip(self):
@@ -2535,195 +3801,6 @@ class App:
         self._relayout()
         if self.show_strip:
             self._highlight_thumb()
-
-    # ---------- 주소창 (모아보기 위) ----------
-    def _build_addr(self):
-        sc = self.ui_scale
-        f = self.addr_frame = tk.Frame(self.root, bg=PANEL)
-        inner = tk.Frame(f, bg=PANEL)
-        inner.pack(fill="x", padx=(8, 10), pady=(6, 6))
-
-        def btn(text, cmd):
-            l = tk.Label(inner, text=text, bg=PANEL, fg=FG, font=("Malgun Gothic", 11),
-                         cursor="hand2", padx=8, pady=1)
-            l.bind("<Button-1>", lambda e: cmd())
-            l.bind("<Enter>", lambda e: l.configure(bg=HOVER_BG))
-            l.bind("<Leave>", lambda e: l.configure(bg=PANEL))
-            return l
-        btn("⬆", self.go_up).pack(side="left")
-        self.addr_var = tk.StringVar()
-        box = self.addr_box = tk.Frame(inner, bg=PANEL2, highlightthickness=1, highlightbackground=PANEL2,
-                                       highlightcolor=ACCENT, cursor="xterm")
-        box.pack(side="left", fill="x", expand=True, padx=(4, 4))
-        ic = tk.Label(box, text="📁", bg=PANEL2, fg=FG_DIM, font=("Malgun Gothic", 10))
-        ic.pack(side="left", padx=(6, 0))
-        ic.bind("<Button-1>", lambda e: self._addr_edit())
-        # 평소: 폴더 단계별 글자(누르면 그 위치로) / 빈 곳 클릭: 경로 직접 입력
-        self._crumb_font = ("Malgun Gothic", 10)
-        cf = self.crumb_frame = tk.Frame(box, bg=PANEL2, height=round(28 * sc), cursor="xterm")
-        cf.pack_propagate(False)
-        cf.bind("<Button-1>", lambda e: self._addr_edit())
-        cf.bind("<Configure>", lambda e: self._crumbs_later())
-        self._crumb_key = None
-        self._crumb_job = None
-        e = self.addr_entry = tk.Entry(box, textvariable=self.addr_var, bg=PANEL2, fg=FG, bd=0,
-                                       insertbackground=FG, relief="flat", font=self._crumb_font,
-                                       selectbackground=ACTIVE_BG, selectforeground=FG)
-        # 글자 입력 중에는 창 전체 단축키(Backspace = 위 폴더, 화살표 = 사진 넘기기 등)가 동작하지 않게
-        e.bindtags((str(e), "Entry", "all"))
-        e.bind("<Return>", lambda ev: self._addr_go())
-        e.bind("<KP_Enter>", lambda ev: self._addr_go())
-        e.bind("<Escape>", lambda ev: self.canvas.focus_set())
-        e.bind("<FocusIn>", lambda ev: self.root.after_idle(lambda: (e.select_range(0, "end"), e.icursor("end"))))
-        e.bind("<FocusOut>", lambda ev: self._addr_show_crumbs())
-        self._addr_show_crumbs()
-        btn("이동", self._addr_go).pack(side="left")
-
-    # 주소창 모드 전환
-    def _addr_edit(self):
-        self.crumb_frame.pack_forget()
-        self.addr_var.set(self._grid_folder())
-        self.addr_entry.pack(side="left", fill="x", expand=True, ipady=round(4 * self.ui_scale), padx=(4, 6))
-        self.addr_entry.focus_set()
-
-    def _addr_show_crumbs(self):
-        self.addr_entry.pack_forget()
-        self.crumb_frame.pack(side="left", fill="x", expand=True, padx=(2, 4))
-        self._crumb_key = None
-        self._crumbs_later()
-
-    def _addr_editing(self):
-        try:
-            return self.root.focus_get() is self.addr_entry
-        except Exception:
-            return False
-
-    def _crumbs_later(self):
-        if self._crumb_job:
-            self.root.after_cancel(self._crumb_job)
-        self._crumb_job = self.root.after(30, self._crumbs_build)
-
-    @staticmethod
-    def _path_steps(folder):
-        """'Z:\\가\\나' → [('Z:', 'Z:\\'), ('가', 'Z:\\가'), ('나', 'Z:\\가\\나')]"""
-        folder = os.path.abspath(folder)
-        drive, rest = os.path.splitdrive(folder)
-        steps = []
-        cur = drive + "\\" if drive else os.sep
-        steps.append((drive.rstrip("\\") or os.sep, cur))
-        for part in [x for x in re.split(r"[\\/]+", rest) if x]:
-            cur = os.path.join(cur, part)
-            steps.append((part, cur))
-        return steps
-
-    def _crumbs_build(self):
-        self._crumb_job = None
-        cf = self.crumb_frame
-        if not cf.winfo_ismapped():
-            return
-        folder = self._grid_folder()
-        avail = cf.winfo_width()
-        key = (folder, avail)
-        if key == self._crumb_key:
-            return
-        self._crumb_key = key
-        for w in cf.winfo_children():
-            w.destroy()
-        if not folder:
-            return
-        import tkinter.font as tkfont
-        fn = tkfont.Font(root=self.root, font=self._crumb_font)
-        fb = tkfont.Font(root=self.root, family="Malgun Gothic", size=10, weight="bold")
-        steps = self._path_steps(folder)
-        pad = 14
-        widths = [(fb if i == len(steps) - 1 else fn).measure(n) + pad + fn.measure(" › ") + 6
-                  for i, (n, _) in enumerate(steps)]
-        start = 0
-        more_w = fn.measure("«") + pad
-        while start < len(steps) - 1 and sum(widths[start:]) + (more_w if start else 0) > avail - 20:
-            start += 1
-
-        def crumb(text, cmd, bold=False):
-            l = tk.Label(cf, text=text, bg=PANEL2, fg=FG, cursor="hand2", padx=5,
-                         font=fb if bold else fn)
-            l.pack(side="left", fill="y")
-            l.bind("<Button-1>", lambda e: cmd())
-            l.bind("<Enter>", lambda e: l.configure(bg=ACTIVE_BG))
-            l.bind("<Leave>", lambda e: l.configure(bg=PANEL2))
-            return l
-
-        def arrow(path):
-            l = tk.Label(cf, text="›", bg=PANEL2, fg=FG_DIM, cursor="hand2", padx=3, font=fn)
-            l.pack(side="left", fill="y")
-            l.bind("<Button-1>", lambda e: self._crumb_menu(path, l))
-            l.bind("<Enter>", lambda e: l.configure(bg=ACTIVE_BG, fg=FG))
-            l.bind("<Leave>", lambda e: l.configure(bg=PANEL2, fg=FG_DIM))
-
-        if start:  # 앞쪽이 길어 안 보이는 단계들
-            crumb("«", lambda: self._crumb_hidden_menu(steps[:start]))
-        for i in range(start, len(steps)):
-            name, path = steps[i]
-            last = i == len(steps) - 1
-            crumb(name, lambda p=path: self._crumb_go(p), bold=last)
-            arrow(path)
-
-    def _crumb_go(self, path):
-        self.canvas.focus_set()
-        if os.path.normcase(os.path.abspath(path)) != os.path.normcase(os.path.abspath(self._grid_folder() or ".")):
-            self.open_path(path)
-
-    def _crumb_menu(self, path, widget):
-        """'›' 를 누르면 그 폴더 안의 하위 폴더 목록"""
-        m = tk.Menu(self.root, tearoff=0)
-        subs = self._subdirs(path)
-        for p in subs[:60]:
-            m.add_command(label=os.path.basename(p), command=lambda p=p: self._crumb_go(p))
-        if len(subs) > 60:
-            m.add_command(label=f"… 외 {len(subs) - 60}개", state="disabled")
-        if not subs:
-            m.add_command(label="(하위 폴더 없음)", state="disabled")
-        m.tk_popup(widget.winfo_rootx(), widget.winfo_rooty() + widget.winfo_height())
-
-    def _crumb_hidden_menu(self, steps):
-        m = tk.Menu(self.root, tearoff=0)
-        for name, p in reversed(steps):
-            m.add_command(label=p, command=lambda p=p: self._crumb_go(p))
-        w = self.crumb_frame
-        m.tk_popup(w.winfo_rootx(), w.winfo_rooty() + w.winfo_height())
-
-    def _addr_focus(self):
-        if not self.show_tree:
-            self.toggle_tree()
-        self.root.after_idle(self._addr_edit)
-        return "break"
-
-    def _addr_sync(self, force=False):
-        """주소창에 지금 폴더 표시 (입력 중이면 건드리지 않음)"""
-        if not hasattr(self, "crumb_frame"):
-            return
-        if self._addr_editing() and not force:
-            return
-        if not self._addr_editing():
-            self._crumbs_later()
-
-    def _addr_go(self):
-        raw = self.addr_var.get().strip().strip('"').strip("'").strip()
-        if not raw:
-            return
-        p = os.path.expandvars(os.path.expanduser(raw))
-        if len(p) == 2 and p[1] == ":":  # "D:" → "D:\"
-            p += "\\"
-        if os.path.isdir(p) or (os.path.isfile(p) and os.path.splitext(p)[1].lower() in EXTS):
-            self.canvas.focus_set()
-            self.open_path(p)
-            self._addr_sync(force=True)
-        elif os.path.isfile(p):  # 사진이 아닌 파일 → 그 파일이 있는 폴더로
-            self.canvas.focus_set()
-            self.open_path(os.path.dirname(p))
-            self._addr_sync(force=True)
-        else:
-            self.flash(f"경로를 찾을 수 없습니다: {raw}", 2500)
-            self.addr_entry.focus_set()
 
     # ---------- 폴더 트리 ----------
     def _build_tree(self):
@@ -2784,7 +3861,7 @@ class App:
             self._tree_add("", label, path)
 
     def _tree_roots(self):
-        roots = []
+        roots = [("★ " + os.path.basename(p.rstrip("\\")) or p, p) for p in self.cfg.get("favorites", []) if os.path.isdir(p)]
         try:
             import winreg
             k = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
@@ -2954,9 +4031,12 @@ class App:
 
     def _grid_folder(self):
         """모아보기가 보여 주는 지금 폴더"""
-        if self.path:
+        return self.current_folder()
+
+    def current_folder(self):
+        if self.path and self.files:
             return os.path.dirname(self.path)
-        return self.cfg.get("last_dir") or ""
+        return self._cur_folder or self.cfg.get("last_dir") or ""
 
     def _parent_of(self, folder):
         """위(상위) 폴더 경로. 드라이브 맨 위면 None"""
@@ -2975,10 +4055,15 @@ class App:
         if not folder:
             self._grid_has_up = False
             return []
-        if self._grid_dirs[0] != folder:
-            up = self._parent_of(folder)
+        key = (folder, self._filter)
+        if self._grid_dirs[0] != key:
+            dirs = self._subdirs(folder)
+            if self._filter:
+                q = self._filter.lower()
+                dirs = [d for d in dirs if q in os.path.basename(d).lower()]
+            up = None if self._filter else self._parent_of(folder)
             self._grid_has_up = up is not None
-            self._grid_dirs = (folder, ([up] if up else []) + self._subdirs(folder))
+            self._grid_dirs = (key, ([up] if up else []) + dirs)
         return self._grid_dirs[1]
 
     _grid_has_up = False
@@ -3019,16 +4104,17 @@ class App:
         self.grid_top = max(0, min(self.grid_top, total - ch))
         top = self.grid_top
         folder = self._grid_folder()
-        self._addr_sync()
         name = os.path.basename(folder.rstrip("\\")) or folder
         c.create_text(x0 + 4, head // 2 - top, anchor="w", fill=FG, font=("Malgun Gothic", 13, "bold"),
-                      text=f"📁 {name}")
-        counts = (f"폴더 {nsub}개  ·  " if nsub else "") + f"사진 {n}장"
+                      text=f"📁 {name}" + (f"   🔍 '{self._filter}'" if self._filter else ""))
+        counts = (f"폴더 {nsub}개  ·  " if nsub else "") + f"사진 {n}장" + (
+            f"  ·  {len(self.sel)}장 선택" if self.sel else "")
         c.create_text(cw - x0 - 4, head // 2 - top, anchor="e", fill=FG_DIM, font=("Malgun Gothic", 9),
                       text=f"{counts}  ·  더블클릭 / Enter = 열기  ·  Backspace = 위 폴더")
         if not slots:
             c.create_text(cw // 2, ch // 2, fill=FG_DIM, font=("Malgun Gothic", 12),
-                          text="이 폴더에는 사진이 없습니다 — 왼쪽에서 다른 폴더를 고르세요")
+                          text=f"'{self._filter}' 이(가) 들어간 사진이 없습니다 — Esc 로 찾기 지우기" if self._filter
+                          else "이 폴더에는 사진이 없습니다 — 왼쪽에서 다른 폴더를 고르세요 (Ctrl+V 로 붙여넣기)")
             self._grid_cells = []
             return
         first = max(0, (top - head) // cell_h) * cols
@@ -3056,11 +4142,16 @@ class App:
                     label = os.path.basename(dirs[j])
             else:
                 i = j - nd
-                sel = i == self.index and self.grid_dir_sel is None
+                p = self.files[i]
+                multi = p in self.sel
+                sel = (multi or (i == self.index and not self.sel)) and self.grid_dir_sel is None
                 if sel:
                     c.create_rectangle(x + 2, y + 2, x + cell_w - 2, y + cell_h - 2,
-                                       fill=ACTIVE_BG, outline=ACCENT, width=2)
-                p = self.files[i]
+                                       fill=ACTIVE_BG, outline=ACCENT if i == self.index or not self.sel else "#b9a6f7",
+                                       width=2)
+                elif i == self.index and self.grid_dir_sel is None:  # 선택은 아니지만 지금 위치 (탐색기의 점선 테두리)
+                    c.create_rectangle(x + 2, y + 2, x + cell_w - 2, y + cell_h - 2,
+                                       outline=ACCENT, width=1, dash=(3, 3))
                 im = self._gthumb.get(p)
                 if im is None:
                     c.create_rectangle(cx - t // 2, cy - t // 2, cx + t // 2, cy + t // 2, fill=PANEL2, outline="")
@@ -3071,6 +4162,9 @@ class App:
                     ph = ImageTk.PhotoImage(im)
                     self._grid_tk[j] = ph
                     c.create_image(cx, cy, image=ph)
+                if multi:  # 여러 장 선택 표시
+                    c.create_oval(x + 8, y + 8, x + 28, y + 28, fill=ACCENT, outline="white", width=2)
+                    c.create_text(x + 18, y + 18, text="✓", fill="white", font=("Segoe UI Symbol", 9, "bold"))
                 label = os.path.basename(p)
             if len(label) > 22:
                 label = label[:10] + "…" + label[-10:]
@@ -3171,7 +4265,7 @@ class App:
         elif y + cell_h > self.grid_top + ch:
             self.grid_top = y + cell_h - ch + 8
 
-    def _grid_move(self, d):
+    def _grid_move(self, d, extend=False):
         if not self.files:
             return
         if self.grid_dir_sel is not None:  # 폴더를 고른 상태에서 화살표 = 사진으로
@@ -3179,9 +4273,26 @@ class App:
             self._grid_see(self.index)
             return self.render()
         i = max(0, min(len(self.files) - 1, self.index + d))
+        if extend:  # Shift+화살표 = 범위 선택
+            if self._anchor is None or self._anchor >= len(self.files):
+                self._anchor = max(0, self.index)
+            lo, hi = sorted((self._anchor, i))
+            self.sel = set(self.files[lo:hi + 1]) if hi > lo else set()
+        else:
+            had = bool(self.sel)
+            self.sel.clear()
+            self._anchor = i
+            if had and i == self.index:
+                self._draw_strip_sel()
+                self.render()
+                self.update_status()
         if i != self.index:
             self._grid_see(i)
             self.load(i)
+        elif extend:
+            self.render()
+            self.update_status()
+        self._draw_strip_sel()
 
     # ---------- 썸네일 띠 ----------
     def _rebuild_strip(self):
@@ -3195,6 +4306,7 @@ class App:
             s.create_rectangle(x, 6, x + THUMB, 6 + THUMB, fill=PANEL2, outline="", tags=(f"ph{i}",))
         s.create_rectangle(0, 0, 0, 0, outline=ACCENT, width=3, tags=("hl",))
         s.configure(scrollregion=(0, 0, max(1, n * TILE_W), THUMB + 12))
+        self.sel &= set(self.files)
         order = sorted(range(n), key=lambda i: abs(i - max(0, self.index)))
         files = list(self.files)
         gen = self.thumb_gen
@@ -3256,6 +4368,7 @@ class App:
         s = self.strip
         x = self.index * TILE_W + 7
         s.coords("hl", x - 3, 3, x + THUMB + 3, 9 + THUMB)
+        self._draw_strip_sel()
         s.tag_raise("hl")
         # 현재 항목이 보이도록 스크롤
         total = len(self.files) * TILE_W
@@ -3267,14 +4380,27 @@ class App:
     def _strip_click(self, e):
         i = int(self.strip.canvasx(e.x) // TILE_W)
         self._strip_press = (e.x, e.y, i) if 0 <= i < len(self.files) else None
-        if 0 <= i < len(self.files) and i != self.index:
+        if not 0 <= i < len(self.files):
+            return
+        if self._select_click(i, e):
+            return
+        if self.files[i] in self.sel:  # 고른 무리를 누르면 그대로 (끌어서 내보내기용)
+            if i != self.index:
+                self.load(i)
+            return
+        if self.sel:
+            self.sel.clear()
+            self._draw_strip_sel()
+            self.update_status()
+        self._anchor = i
+        if i != self.index:
             self.load(i)
 
     def _strip_motion(self, e):
         sp = getattr(self, "_strip_press", None)
         if sp and abs(e.x - sp[0]) + abs(e.y - sp[1]) > 10:
             self._strip_press = None
-            self._drag_out([sp[2]])
+            self._drag_out(self._drag_idxs(sp[2]))
 
     # ---------- 창 아이콘 · 기본 뷰어 ----------
     def _set_window_icon(self):
@@ -3282,6 +4408,45 @@ class App:
             if not os.path.exists(winassoc.ICON):
                 icons.save_app_ico(winassoc.ICON)
             self.root.iconbitmap(default=winassoc.ICON)
+        except Exception:
+            pass
+        self.root.after(200, self._set_taskbar_icon)
+
+    def _set_taskbar_icon(self):
+        """작업 표시줄 아이콘: 창에 큰/작은 아이콘을 직접 넣고, 작업 표시줄이 포토뷰 앱으로 알아보게 한다."""
+        try:
+            u32 = ctypes.windll.user32
+            u32.GetParent.restype = wintypes.HWND
+            u32.GetParent.argtypes = [wintypes.HWND]
+            hwnd = u32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+            u32.LoadImageW.restype = wintypes.HANDLE
+            u32.LoadImageW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT,
+                                       ctypes.c_int, ctypes.c_int, wintypes.UINT]
+            u32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            u32.SetClassLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+            u32.SetClassLongPtrW.restype = ctypes.c_void_p
+            self._hicons = []
+            # (ICON_SMALL=0, GCLP_HICONSM=-34, SM_CXSMICON=49) / (ICON_BIG=1, GCLP_HICON=-14, SM_CXICON=11)
+            for which, gcl, metric, mult in ((0, -34, 49, 1), (1, -14, 11, 2)):
+                sz = u32.GetSystemMetrics(metric) * mult  # 큰 아이콘은 넉넉하게 (작업 표시줄 확대 대비)
+                h = u32.LoadImageW(None, winassoc.ICON, 1, sz, sz, 0x10)  # IMAGE_ICON, LR_LOADFROMFILE
+                if h:
+                    self._hicons.append(h)
+                    u32.SendMessageW(hwnd, 0x0080, which, h)  # WM_SETICON
+                    u32.SetClassLongPtrW(hwnd, gcl, h)
+        except Exception:
+            pass
+        try:  # 작업 표시줄 고정 시에도 포토뷰 아이콘 · 이름 · 실행 파일을 쓰도록
+            from win32com.propsys import propsys, pscon
+            ps = propsys.SHGetPropertyStoreForWindow(hwnd, propsys.IID_IPropertyStore)
+            ps.SetValue(pscon.PKEY_AppUserModel_ID, propsys.PROPVARIANTType(APP_ID))
+            ps.SetValue(pscon.PKEY_AppUserModel_RelaunchIconResource,
+                        propsys.PROPVARIANTType(winassoc.ICON + ",0"))
+            ps.SetValue(pscon.PKEY_AppUserModel_RelaunchDisplayNameResource, propsys.PROPVARIANTType(APP_NAME))
+            if os.path.exists(winassoc.LAUNCHER):
+                ps.SetValue(pscon.PKEY_AppUserModel_RelaunchCommand,
+                            propsys.PROPVARIANTType(f'"{winassoc.LAUNCHER}"'))
+            ps.Commit()
         except Exception:
             pass
 
@@ -3323,8 +4488,38 @@ class App:
 
 
 def main():
+    a = sys.argv[1:]
+    if a and a[0] == "--print":        # 설치판에서 인쇄 창 띄우기
+        import print_helper
+        return print_helper.main(a[1:])
+    if a and a[0] == "--selftest":     # 설치판 점검: 필요한 부품이 다 들어 있는지
+        out = []
+        for m in ("numpy", "cv2", "PIL.ImageTk", "win32com.shell.shell", "win32com.propsys.propsys",
+                  "win32print", "win32ui", "dragout", "print_helper", "setup_tasks", "upscale",
+                  "print_dialog", "cute_dialogs", "correct", "fileclip", "sidebuttons", "alsee"):
+            try:
+                __import__(m)
+                out.append(f"ok   {m}")
+            except Exception as ex:
+                out.append(f"FAIL {m}: {ex!r}")
+        try:
+            import onnxruntime as ort
+            out.append(f"ok   onnxruntime {ort.__version__} {ort.get_available_providers()}")
+        except Exception as ex:
+            out.append(f"FAIL onnxruntime: {ex!r}")
+        out.append("models: " + ", ".join(os.listdir(os.path.join(APP_DIR, "models"))))
+        with open(a[1], "w", encoding="utf-8") as f:
+            f.write("\n".join(out))
+        return
+    if a and a[0] in ("--install", "--uninstall"):  # 설치 프로그램 · 제거
+        import setup_tasks
+        return setup_tasks.main(a)
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+    try:  # 창을 만들기 전에: 작업 표시줄에서 pythonw 대신 포토뷰로 묶이게
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
     except Exception:
         pass
     root = tk.Tk()

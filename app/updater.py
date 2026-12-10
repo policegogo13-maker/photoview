@@ -50,6 +50,26 @@ def check():
     return None
 
 
+def local_edits(manifest):
+    """마지막 업데이트 뒤 이 PC에서 고친 파일 (덮어쓰면 그 작업이 사라짐)"""
+    try:
+        since = os.path.getmtime(LOCAL_VERSION)
+    except OSError:
+        since = 0
+    out = []
+    for rel, sha in manifest.get("files", {}).items():
+        try:
+            p = os.path.join(APP_DIR, *_safe(rel).split("/"))
+            if not os.path.isfile(p) or os.path.getmtime(p) <= since + 5:
+                continue
+            with open(p, "rb") as f:
+                if hashlib.sha256(f.read()).hexdigest() != sha:
+                    out.append(rel)
+        except (OSError, ValueError):
+            pass
+    return out
+
+
 def _safe(rel):
     rel = rel.replace("\\", "/")
     if rel.startswith("/") or ".." in rel.split("/") or ":" in rel:

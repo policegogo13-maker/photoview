@@ -15,7 +15,7 @@ APP_REG = r"Software\PhotoView"
 CAPS = APP_REG + r"\Capabilities"
 APP_NAME = "포토뷰"
 HK = winreg.HKEY_CURRENT_USER
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
+APP_DIR = (os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(APP_DIR, "image_viewer.py")
 ICON = os.path.join(APP_DIR, "photoview.ico")
 
@@ -27,6 +27,11 @@ def _pythonw():
 
 
 LAUNCHER = os.path.join(APP_DIR, "PhotoView.exe")
+
+
+FROZEN = getattr(sys, "frozen", False)
+if FROZEN:  # 설치판: 포토뷰 자체가 PhotoView.exe
+    LAUNCHER = sys.executable
 
 
 def command():

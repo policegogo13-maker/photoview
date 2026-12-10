@@ -13,7 +13,7 @@ import cv2
 from PIL import Image
 
 # 앱 폴더의 gpu_libs (onnxruntime-directml) 를 우선 사용 → 그래픽카드(DirectML)로 AI 실행
-_GPU_LIBS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gpu_libs")
+_GPU_LIBS = os.path.join((os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))), "gpu_libs")
 if os.path.isdir(_GPU_LIBS) and _GPU_LIBS not in sys.path:
     sys.path.insert(0, _GPU_LIBS)
 
@@ -100,7 +100,7 @@ def list_models():
     return sorted(f for f in os.listdir(MODEL_DIR) if f.lower().endswith(".onnx"))
 
 
-MODEL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models")
+MODEL_DIR = os.path.join((os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))), "models")
 
 
 class AIUpscaler:
