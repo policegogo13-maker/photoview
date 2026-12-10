@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.old
+app/models/
+app/gpu_libs/
+app/settings.json
+app/python_path.txt
