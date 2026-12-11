@@ -2654,18 +2654,173 @@ class App:
         self.addr_var = tk.StringVar()
         abox, ae = entry_box(inner, self.addr_var)
         abox.pack(side="left", fill="x", expand=True, padx=(6, 0))
-        tk.Label(abox, text="📁", bg=PANEL2, font=("Segoe UI Emoji", 9)).pack(side="left", padx=(6, 0))
+        icon = tk.Label(abox, text="📁", bg=PANEL2, font=("Segoe UI Emoji", 9), cursor="xterm")
+        icon.pack(side="left", padx=(6, 0))
+        icon.bind("<Button-1>", lambda e: self._addr_edit())
         cp = tk.Label(abox, text="복사", bg=PANEL2, fg=ACCENT, cursor="hand2", font=("Malgun Gothic", 9, "bold"),
                       padx=8)
         cp.pack(side="right")
-        ae.pack(side="left", fill="x", expand=True, ipady=3, padx=(2, 4))
         cp.bind("<Button-1>", lambda e: self._addr_copy())
         cp.bind("<Enter>", lambda e: self.tooltip.schedule(cp, "이 경로를 클립보드에 복사"))
         cp.bind("<Leave>", lambda e: self.tooltip.cancel())
-        self.addr_entry = ae
+        self.addr_box, self.addr_entry = abox, ae
+        # 평소에는 탐색기처럼 폴더 단계 글자(누르면 그 폴더로, › 누르면 하위 폴더 목록),
+        # 빈 곳을 누르거나 Ctrl+L · Alt+D 를 누르면 경로를 직접 입력하는 칸으로 바뀐다
+        self._crumb_font = ("Malgun Gothic", 10)
+        cf = self.crumb_frame = tk.Frame(abox, bg=PANEL2, height=round(26 * self.ui_scale), cursor="xterm")
+        cf.pack_propagate(False)
+        cf.bind("<Button-1>", lambda e: self._addr_edit())
+        cf.bind("<Configure>", lambda e: self._crumbs_later())
+        cf.bind("<Map>", lambda e: self._crumbs_later())
+        self._crumb_key, self._crumb_job = None, None
         ae.bind("<Return>", lambda e: self._addr_go())
         ae.bind("<Escape>", lambda e: (self._addr_update(force=True), self.canvas.focus_set()))
-        ae.bind("<FocusOut>", lambda e: self._addr_update(force=True), add="+")
+        ae.bind("<FocusOut>", lambda e: (self._addr_update(force=True), self._addr_show_crumbs()), add="+")
+        self._addr_show_crumbs()
+
+    # ---------- 주소창: 폴더 단계 (탐색기식) ----------
+    def _addr_edit(self):
+        if self.fullscreen:
+            self.toggle_fullscreen()
+        self.crumb_frame.pack_forget()
+        self._addr_update(force=True)
+        self.addr_entry.pack(side="left", fill="x", expand=True, ipady=3, padx=(2, 4))
+        self.addr_entry.focus_set()
+        self.addr_entry.after_idle(lambda: (self.addr_entry.select_range(0, "end"), self.addr_entry.icursor("end")))
+
+    def _addr_show_crumbs(self):
+        self.addr_entry.pack_forget()
+        self.crumb_frame.pack(side="left", fill="x", expand=True, padx=(2, 4))
+        self._crumb_key = None
+        self._crumbs_later()
+
+    def _addr_editing(self):
+        try:
+            return self.root.focus_get() is self.addr_entry
+        except (KeyError, tk.TclError):
+            return False
+
+    def _crumbs_later(self):
+        if not hasattr(self, "crumb_frame"):
+            return
+        if self._crumb_job:
+            self.root.after_cancel(self._crumb_job)
+        self._crumb_job = self.root.after(30, self._crumbs_build)
+
+    @staticmethod
+    def _path_steps(folder):
+        """'Z:\\가\\나' → [('Z:', 'Z:\\'), ('가', 'Z:\\가'), ('나', 'Z:\\가\\나')]"""
+        folder = os.path.abspath(folder)
+        if folder.startswith("\\\\"):  # 네트워크 경로 \\서버\공유\…
+            parts = [x for x in folder.split("\\") if x]
+            root = "\\\\" + "\\".join(parts[:2]) + "\\"
+            steps = [("\\\\" + "\\".join(parts[:2]), root)]
+            cur = root
+            for part in parts[2:]:
+                cur = os.path.join(cur, part)
+                steps.append((part, cur))
+            return steps
+        drive, rest = os.path.splitdrive(folder)
+        cur = drive + "\\" if drive else os.sep
+        steps = [(drive or os.sep, cur)]
+        for part in [x for x in re.split(r"[\\/]+", rest) if x]:
+            cur = os.path.join(cur, part)
+            steps.append((part, cur))
+        return steps
+
+    def _crumbs_build(self):
+        self._crumb_job = None
+        cf = self.crumb_frame
+        if not cf.winfo_manager():  # 입력 모드
+            return
+        folder = self.current_folder()
+        fname = os.path.basename(self.path) if (self.path and self.files and not self.show_tree) else ""
+        avail = cf.winfo_width()
+        key = (folder, fname, avail)
+        if key == self._crumb_key:
+            return
+        self._crumb_key = key
+        for w in cf.winfo_children():
+            w.destroy()
+        if not folder:
+            tk.Label(cf, text="폴더를 열거나 경로를 입력하세요 (여기를 누르기)", bg=PANEL2, fg=FG_DIM,
+                     font=self._crumb_font).pack(side="left")
+            return
+        import tkinter.font as tkfont
+        fn = tkfont.Font(root=self.root, font=self._crumb_font)
+        fb = tkfont.Font(root=self.root, family="Malgun Gothic", size=10, weight="bold")
+        steps = self._path_steps(folder)
+        pad = 12
+        arrow_w = fn.measure("›") + 8
+        widths = [(fb if i == len(steps) - 1 else fn).measure(n) + pad + arrow_w for i, (n, _) in enumerate(steps)]
+        tail_w = fn.measure(fname) + 16 if fname else 0
+        start = 0
+        more_w = fn.measure("«") + pad + arrow_w
+        while start < len(steps) - 1 and sum(widths[start:]) + tail_w + (more_w if start else 0) > avail - 24:
+            start += 1
+        if fname and sum(widths[start:]) + tail_w + (more_w if start else 0) > avail - 24:
+            fname = ""  # 자리가 없으면 파일 이름은 빼고 폴더 단계만
+
+        def crumb(text, cmd, bold=False, tip=None):
+            lb = tk.Label(cf, text=text, bg=PANEL2, fg=FG, cursor="hand2", padx=5, font=fb if bold else fn)
+            lb.pack(side="left", fill="y")
+            lb.bind("<Button-1>", lambda e: cmd())
+            lb.bind("<Enter>", lambda e: (lb.configure(bg=ACTIVE_BG), tip and self.tooltip.schedule(lb, tip)))
+            lb.bind("<Leave>", lambda e: (lb.configure(bg=PANEL2), self.tooltip.cancel()))
+            return lb
+
+        def arrow(path):
+            lb = tk.Label(cf, text="›", bg=PANEL2, fg=FG_DIM, cursor="hand2", padx=3, font=fn)
+            lb.pack(side="left", fill="y")
+            lb.bind("<Button-1>", lambda e: self._crumb_menu(path, lb))
+            lb.bind("<Enter>", lambda e: lb.configure(bg=ACTIVE_BG, fg=FG))
+            lb.bind("<Leave>", lambda e: lb.configure(bg=PANEL2, fg=FG_DIM))
+
+        if start:  # 앞쪽이 길어 안 보이는 단계들
+            crumb("«", lambda: self._crumb_hidden_menu(steps[:start]), tip="앞쪽 폴더")
+            arrow(steps[start - 1][1])
+        for i in range(start, len(steps)):
+            name, path = steps[i]
+            last = i == len(steps) - 1
+            crumb(name, lambda p=path: self._crumb_go(p), bold=last and not fname, tip=path)
+            if not last or fname:
+                arrow(path)
+        if fname:
+            tk.Label(cf, text=fname, bg=PANEL2, fg=FG_DIM, padx=5, font=fn).pack(side="left", fill="y")
+
+    def _crumb_go(self, path):
+        self.canvas.focus_set()
+        cur = self.current_folder()
+        if cur and os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(cur)):
+            if not self.show_tree:  # 사진을 보던 중이면 그 폴더 목록으로
+                self.toggle_tree()
+            return
+        if not os.path.isdir(path):
+            return self.flash("그 폴더가 없습니다")
+        self.open_path(path)
+        if not self.show_tree:
+            self.toggle_tree()
+
+    def _crumb_menu(self, path, widget):
+        """'›' 를 누르면 그 폴더 안의 하위 폴더 목록"""
+        m = tk.Menu(self.root, tearoff=0)
+        subs = self._subdirs(path)
+        cur = os.path.normcase(os.path.abspath(self.current_folder() or ""))
+        for sp in subs[:80]:
+            on = cur == os.path.normcase(sp) or cur.startswith(os.path.normcase(sp) + os.sep)
+            m.add_command(label=("▸ " if on else "   ") + os.path.basename(sp), command=lambda sp=sp: self._crumb_go(sp))
+        if len(subs) > 80:
+            m.add_command(label=f"… 외 {len(subs) - 80}개", state="disabled")
+        if not subs:
+            m.add_command(label="(하위 폴더 없음)", state="disabled")
+        m.tk_popup(widget.winfo_rootx(), widget.winfo_rooty() + widget.winfo_height())
+
+    def _crumb_hidden_menu(self, steps):
+        m = tk.Menu(self.root, tearoff=0)
+        for name, sp in reversed(steps):
+            m.add_command(label=sp, command=lambda sp=sp: self._crumb_go(sp))
+        w = self.crumb_frame
+        m.tk_popup(w.winfo_rootx(), w.winfo_rooty() + w.winfo_height())
 
     def _addr_update(self, force=False):
         if not hasattr(self, "addr_var"):
@@ -2676,9 +2831,14 @@ class App:
         except (KeyError, tk.TclError):
             pass
         folder = self.current_folder()
-        t = os.path.normpath(self.path) if (self.path and self.files) else (os.path.normpath(folder) if folder else "")
+        if self.path and self.files and not self.show_tree:
+            t = os.path.normpath(self.path)
+        else:
+            t = os.path.normpath(folder) if folder else ""
         if self.addr_var.get() != t:
             self.addr_var.set(t)
+        if not self._addr_editing():
+            self._crumbs_later()
 
     def _addr_copy(self):
         t = self.addr_var.get().strip()
@@ -2688,10 +2848,7 @@ class App:
             self.flash("경로를 복사했습니다")
 
     def focus_address(self):
-        if self.fullscreen:
-            self.toggle_fullscreen()
-        self.addr_entry.focus_set()
-        self.addr_entry.select_range(0, "end")
+        self._addr_edit()
 
     def focus_find(self):
         if self.fullscreen:
