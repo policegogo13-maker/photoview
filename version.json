@@ -1,6 +1,6 @@
 {
- "version": 3,
- "notes": "주소창이 탐색기처럼 폴더 단계로 표시: 폴더 이름을 누르면 그 폴더로, › 누르면 하위 폴더 목록, 빈 곳이나 Ctrl+L 은 직접 입력",
+ "version": 4,
+ "notes": "Caps Lock 이 켜져 있어도 Ctrl+C/X/V 등 단축키가 됨. 목록을 보는 동안 탐색기에서 파일이 들어오거나 빠지면 저절로 새로 고침",
  "files": {
   "PhotoView.exe": "2806f11a7c372061f1ccc9269de99a82bae8b3c6c98f347ec5976d85b239432e",
   "alsee.py": "b910d49ec56910b8d801dba6c7599b260484a949aaa43b167d3155eab0f980c9",
@@ -10,7 +10,7 @@
   "extras.py": "fb06e030e23f08a072ed2aeae7d535e10e0ef456dc5e19cecfb7795e4c3c56b0",
   "fileclip.py": "cf3c5595a05060f0344a5ce4d47256b8489bd3139b60dd1c947804abf867bab7",
   "icons.py": "e419af48b2aab0b11b04dea550e5411a6bbed9dadd9324ec3efe3a7108c9e588",
-  "image_viewer.py": "504e4aad52ae481920c2008151c383fa6b6ff86843265053f8f43850d1a79074",
+  "image_viewer.py": "3bafcf7fd5cde832ca83b0b9a233881162016893b5c042bf4b4432e0a4369da6",
   "launcher/PhotoView.cs": "c6eced20d7f5a28dc80e5c4721ed28283abf758de3e9e6a4f9e8eb4c55a45752",
   "photoview.ico": "bd1cba0de8f74e840705e2d3e93da31ce5b1ece9e17d6b7211942e26325bbfca",
   "print_dialog.py": "8a8646f48d0bcfaac776481ddc715a734466bfb9ea846c11fad8452df978a978",

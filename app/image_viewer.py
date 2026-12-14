@@ -560,6 +560,8 @@ class App:
         self.canvas.bind("<Double-Button-1>", self._double)
         self.canvas.bind("<Button-3>", self._context_menu)
         r.bind("<FocusIn>", lambda e: self._maybe_refresh(), add="+")
+        self._watch_res = None
+        r.after(2000, self._watch_folder)
 
         # 왼쪽 폴더 트리 (사진 더블클릭으로 열고 닫기)
         self._build_tree()
@@ -887,6 +889,7 @@ class App:
 
     def _bind_keys(self):
         r = self.root
+        combos = {}
 
         def b(seq, fn):  # 주소창 · 찾기 칸에 글자를 칠 때는 창 전체 단축키가 끼어들지 않게
             def h(e, fn=fn):
@@ -894,7 +897,19 @@ class App:
                     return None
                 fn(e)
                 return "break" if seq.startswith("<Alt-") else None
-            r.bind(seq, h)
+            m = re.fullmatch(r"<(Control|Control-Alt)-([A-Za-z])>", seq)
+            if not m:
+                r.bind(seq, h)
+                return
+            # Ctrl+글자: Caps Lock 이 켜지면 Tk 가 c 를 C 로 알려 주므로, 글자 모양이 아니라 Shift 를 눌렀는지로 가른다
+            mod, ch = m.groups()
+            combos[mod, ch] = h
+
+            def by_shift(e, mod=mod, ch=ch):
+                f = combos.get((mod, ch.upper() if e.state & 0x1 else ch.lower()))
+                return f(e) if f else None
+            r.bind(f"<{mod}-{ch.lower()}>", by_shift)
+            r.bind(f"<{mod}-{ch.upper()}>", by_shift)
         b("<Right>", lambda e: self.next()); b("<Next>", lambda e: self.next())
         b("<space>", lambda e: self.next())
         b("<Left>", lambda e: self.prev()); b("<Prior>", lambda e: self.prev())
@@ -2430,6 +2445,7 @@ class App:
         if cur and self.dirty and cur not in files and os.path.exists(cur):
             files.append(cur)
         self.files = files
+        self.sel &= set(files)  # 없어진 파일은 선택에서도 뺀다
         self._rebuild_strip()
         if cur in files:
             self.index = files.index(cur)
@@ -2443,6 +2459,33 @@ class App:
             self.update_status("이미지가 없는 폴더입니다")
         if not quiet:
             self.flash("새로 고침")
+
+    def _watch_folder(self):
+        """목록을 보는 동안 탐색기 등에서 파일이 들어오거나 빠지면 창을 누르지 않아도 반영한다.
+        느린 네트워크 폴더에서 화면이 멈추지 않게 확인은 따로 도는 스레드에서 한다."""
+        try:
+            folder = self.current_folder()
+            busy = (not self.show_tree or self.dirty or not folder or self.root.grab_current() is not None
+                    or ctypes.windll.user32.GetAsyncKeyState(1) & 0x8000)  # 끌기 · 선택 중
+            res, self._watch_res = self._watch_res, None
+            if res and not busy and res[0] == folder and res[1] == res[2]:  # 0.4초 동안 더 안 바뀌었을 때만
+                old = self._scan_mtime.get(os.path.normcase(folder))
+                if old is not None and res[2] != old:
+                    self.refresh(quiet=True)
+            t = getattr(self, "_watch_thread", None)
+            if not busy and not (t and t.is_alive()):
+                def look(folder=folder):
+                    try:
+                        a = os.path.getmtime(folder)
+                        time.sleep(0.4)
+                        self._watch_res = (folder, a, os.path.getmtime(folder))
+                    except OSError:
+                        pass
+                self._watch_thread = threading.Thread(target=look, daemon=True)
+                self._watch_thread.start()
+        except (KeyError, tk.TclError):
+            pass
+        self.root.after(1000, self._watch_folder)
 
     def _maybe_refresh(self):
         """창으로 돌아왔을 때 탐색기 등에서 폴더 내용이 바뀌었으면 조용히 새로 고침"""
