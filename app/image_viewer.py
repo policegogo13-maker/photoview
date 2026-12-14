@@ -400,13 +400,18 @@ class App:
         self.thumb_gen = 0
         self.thumb_q = queue.Queue()
         self.thumb_imgs = {}
-        self.show_strip = True
+        self.show_strip = bool(self.cfg.get("show_strip", True))   # 사진 아래 목록
         # 사진 파일을 더블클릭해서 열었으면 바로 크게 보기, 그 밖에는 지난번 모드 그대로
         self.show_tree = bool(self.cfg.get("show_tree", False)) and not (start and os.path.isfile(start))
         self.grid_top = 0                  # 썸네일 모아보기 세로 스크롤 위치
         self._grid_cells = []
-        self._grid_tk = {}
+        self.list_mode = self.cfg.get("list_mode") if self.cfg.get("list_mode") in dict(self.LIST_MODES) else "large"
+        self._grid_ph = {}                 # 화면에 보이는 썸네일 (경로 → (원본, 크기, PhotoImage))
         self._gthumb = OrderedDict()       # 경로 → 모아보기용 썸네일 (PIL)
+        self._gthumb_px = 0                # 위 썸네일을 만든 크기
+        self._gmeta = {}                   # 경로 → 자세히 보기용 정보 (수정 시각 · 크기 · 사진 크기 · 찍은 날)
+        self._grid_want_dirs = []
+        self._grid_cols_xy = []            # 자세히 보기 제목 줄: (열, x0, x1)
         self._grid_dirs = (None, [])       # (폴더, 그 안의 하위 폴더 목록) — 모아보기 폴더 칸
         self.grid_dir_sel = None           # 모아보기에서 고른 하위 폴더 번호
         self._grid_want = []
@@ -535,6 +540,12 @@ class App:
         self.st_left.pack(side="left", padx=8)
         self.st_right = tk.Label(self.status, bg=PANEL, fg=FG_DIM, anchor="e", font=("Malgun Gothic", 9))
         self.st_right.pack(side="right", padx=8)
+
+        # 사진 아래 목록을 접고 펴는 손잡이 (목록을 숨겨도 남아 있다)
+        hb = self.strip_handle = tk.Label(r, bg=PANEL2, fg=FG, cursor="hand2", font=("Malgun Gothic", 9), pady=1)
+        hb.bind("<Button-1>", lambda e: self.toggle_strip())
+        hb.bind("<Enter>", lambda e: hb.configure(bg=ACTIVE_BG))
+        hb.bind("<Leave>", lambda e: hb.configure(bg=PANEL2))
 
         # 썸네일 띠
         self.strip_frame = tk.Frame(r, bg=PANEL)
@@ -699,9 +710,13 @@ class App:
         m.add_separator()
         A(m, "전체 화면", self.toggle_fullscreen, "F11 / Enter", "fullscreen")
         A(m, "슬라이드쇼", self.toggle_slideshow, "F5", "slides")
-        A(m, "썸네일 띠 보이기/숨기기", self.toggle_strip, "T", "strip")
+        A(m, "사진 아래 목록 보이기/숨기기", self.toggle_strip, "T", "strip")
         A(m, "폴더 트리 · 썸네일 모아보기", self.toggle_tree, "더블클릭 / F", "folder")
         m.add_separator()
+        self.list_mode_var = tk.StringVar(value=self.list_mode)
+        lm = tk.Menu(m, tearoff=0)
+        self._fill_list_modes(lm)
+        m.add_cascade(label="파일 목록 보기 방식", menu=lm, image=self.ic_menu["view4"], compound="left")
         sm = tk.Menu(m, tearoff=0)
         self.sort_var = tk.StringVar(value=self.cfg.get("sort", "name"))
         for key, label in self.SORTS:
@@ -731,6 +746,49 @@ class App:
         mb.add_cascade(label="도움말", menu=m)
         self.root.config(menu=mb)
         self.menubar = mb
+
+    # ---------- 파일 목록 보기 방식 (탐색기의 '보기') ----------
+    LIST_MODES = [("xlarge", "아주 큰 아이콘"), ("large", "큰 아이콘"), ("medium", "보통 아이콘"),
+                  ("small", "작은 아이콘"), ("list", "목록"), ("details", "자세히")]
+
+    def _fill_list_modes(self, m):
+        for i, (key, label) in enumerate(self.LIST_MODES):
+            m.add_radiobutton(label=label, value=key, variable=self.list_mode_var, accelerator=f"Ctrl+Shift+{i + 1}",
+                              command=lambda k=key: self.set_list_mode(k))
+
+    def set_list_mode(self, mode):
+        if self.fullscreen:
+            self.toggle_fullscreen()
+        changed = mode != self.list_mode
+        self.list_mode = self.cfg["list_mode"] = mode
+        self.list_mode_var.set(mode)
+        if changed:
+            self._grid_ph = {}
+        if not self.show_tree:  # 사진을 크게 보던 중이면 목록으로
+            self.toggle_tree()
+        self._grid_subdirs()
+        self._grid_see(self.index)
+        self.render()
+        self.flash(f"보기: {dict(self.LIST_MODES)[mode]}")
+
+    def _step_list_mode(self, d):
+        """Ctrl+휠: 한 단계 크게(-1) · 작게(+1)"""
+        keys = [k for k, _ in self.LIST_MODES]
+        i = max(0, min(len(keys) - 1, keys.index(self.list_mode) + d))
+        if keys[i] != self.list_mode:
+            self.set_list_mode(keys[i])
+
+    def _list_mode_menu(self, w):
+        m = tk.Menu(self.root, tearoff=0)
+        self._fill_list_modes(m)
+        m.add_separator()
+        sm = tk.Menu(m, tearoff=0)
+        for key, label in self.SORTS:
+            sm.add_radiobutton(label=label, value=key, variable=self.sort_var, command=lambda k=key: self.set_sort(k))
+        m.add_cascade(label="정렬", menu=sm)
+        m.add_command(label="사진 아래 목록 숨기기" if self.show_strip else "사진 아래 목록 보이기",
+                      accelerator="T", command=self.toggle_strip)
+        m.tk_popup(w.winfo_rootx(), w.winfo_rooty() + w.winfo_height())
 
     # ---------- 아이콘 툴바 ----------
     def _build_toolbar(self):
@@ -979,6 +1037,9 @@ class App:
         b("<Control-Key-1>", lambda e: self.set_view(1))
         b("<Control-Key-2>", lambda e: self.set_view(2))
         b("<Control-Key-4>", lambda e: self.set_view(4))
+        for i, (k, _) in enumerate(self.LIST_MODES):  # Ctrl+Shift+1~6 = 목록 보기 방식 (탐색기와 같은 자리)
+            for ks in ("exclam", "at", "numbersign", "dollar", "percent", "asciicircum")[i], f"Shift-Key-{i + 1}":
+                b(f"<Control-{ks}>", lambda e, k=k: self.set_list_mode(k))
         b("<KeyPress-b>", self._compare_on)
         b("<KeyRelease-b>", self._compare_off)
 
@@ -1008,7 +1069,7 @@ class App:
 
     SORTS = [("name", "이름순"), ("name_desc", "이름 거꾸로"), ("taken_old", "촬영 날짜순 (오래된 것부터)"),
              ("taken_new", "촬영 날짜순 (최근 것부터)"), ("date_new", "수정 날짜순 (최근)"), ("date_old", "수정 날짜순 (오래된)"),
-             ("size", "큰 파일순"), ("type", "형식순")]
+             ("size", "큰 파일순"), ("size_small", "작은 파일순"), ("type", "형식순")]
 
     def _sorted(self, paths):
         mode = self.cfg.get("sort", "name")
@@ -1022,8 +1083,8 @@ class App:
             return sorted(paths, key=mt, reverse=True)
         if mode == "date_old":
             return sorted(paths, key=mt)
-        if mode == "size":
-            return sorted(paths, key=lambda p: os.path.getsize(p) if os.path.exists(p) else 0, reverse=True)
+        if mode in ("size", "size_small"):
+            return sorted(paths, key=lambda p: os.path.getsize(p) if os.path.exists(p) else 0, reverse=mode == "size")
         if mode == "type":
             return sorted(paths, key=lambda p: (os.path.splitext(p)[1].lower(), natural_key(os.path.basename(p))))
         if mode == "name_desc":
@@ -1576,6 +1637,8 @@ class App:
     # ---------- 마우스 ----------
     def _wheel(self, e):
         if self.show_tree:
+            if e.state & 0x4:  # Ctrl + 휠 = 아이콘 크게 · 작게
+                return self._step_list_mode(-1 if e.delta > 0 else 1)
             return self._grid_scroll(-e.delta)
         if self.view_n > 1:
             self.prev() if e.delta > 0 else self.next()
@@ -1589,6 +1652,9 @@ class App:
 
     def _double(self, e):
         if self.show_tree:  # 모아보기에서 더블클릭 = 폴더 열기 / 그 사진 크게 보기
+            col = self._details_head_at(e.x, e.y)
+            if col:
+                return self._sort_by_col(col)
             hit = self._grid_hit(e.x, e.y)
             if hit and hit[0] == "dir":
                 return self._grid_open_dir(hit[1])
@@ -1624,6 +1690,10 @@ class App:
             cb(a)
             return
         if self.show_tree:
+            col = self._details_head_at(e.x, e.y)
+            if col:
+                self._drag = None
+                return self._sort_by_col(col)
             hit = self._grid_hit(e.x, e.y)
             if hit and hit[0] == "dir":
                 self.grid_dir_sel = hit[1]
@@ -1755,6 +1825,10 @@ class App:
             if self.files:
                 A(m, "모두 선택", self.select_all, "Ctrl+A", "_blank")
             A(m, "새로 고침", self.refresh, "F5", "_blank")
+            if self.show_tree:
+                lm = tk.Menu(m, tearoff=0)
+                self._fill_list_modes(lm)
+                m.add_cascade(label="보기 방식", menu=lm, image=self.ic_menu["view4"], compound="left")
             if self.current_folder():
                 m.add_separator()
                 A(m, "탐색기에서 이 폴더 열기", lambda: os.startfile(self.current_folder()), None, "reveal")
@@ -2441,6 +2515,7 @@ class App:
         self._grid_dirs = (None, [])
         if not quiet:
             self._gthumb.clear()
+            self._gmeta.clear()
         files = self._scan(folder)
         if cur and self.dirty and cur not in files and os.path.exists(cur):
             files.append(cur)
@@ -2656,6 +2731,15 @@ class App:
             ent.bind("<FocusOut>", fout, add="+")
             ent.bind("<Control-a>", lambda e: (ent.select_range(0, "end"), ent.icursor("end"), "break")[-1])
             return box, ent
+
+        # 보기 방식 (맨 오른쪽)
+        vb = self.view_btn = tk.Label(inner, text="▦ 보기 ▾", bg=PANEL2, fg=FG, cursor="hand2", padx=10, pady=4,
+                                      font=("Malgun Gothic", 9, "bold"))
+        vb.pack(side="right", padx=(6, 0))
+        vb.bind("<Button-1>", lambda e: (self.tooltip.cancel(), self._list_mode_menu(vb)))
+        vb.bind("<Enter>", lambda e: (vb.configure(bg=ACTIVE_BG), self.tooltip.schedule(
+            vb, "파일 목록 보기 방식\n아이콘 크기 · 목록 · 자세히   (목록에서 Ctrl+휠)")))
+        vb.bind("<Leave>", lambda e: (vb.configure(bg=PANEL2), self.tooltip.cancel()))
 
         # 찾기 (오른쪽)
         self.find_var = tk.StringVar()
@@ -3935,7 +4019,8 @@ class App:
                 ("← → / PgUp PgDn / 휠", "이전 · 다음 이미지"), ("Space / Backspace", "다음 · 이전"),
                 ("Home / End", "처음 · 마지막"), ("Ctrl + 휠, + / -", "확대 · 축소"),
                 ("0 / 1", "창에 맞춤 · 실제 크기"), ("드래그", "확대 상태에서 이동"),
-                ("Enter / F11", "전체 화면"), ("더블클릭 / F", "폴더 트리 + 썸네일 모아보기"), ("F5", "슬라이드쇼"), ("T", "썸네일 띠"),
+                ("Enter / F11", "전체 화면"), ("더블클릭 / F", "폴더 트리 + 썸네일 모아보기"), ("F5", "슬라이드쇼"),
+                ("T", "사진 아래 목록 보이기 · 숨기기"), ("Ctrl+Shift+1 ~ 6", "목록 보기 방식 (목록에서 Ctrl+휠)"),
                 ("U", "✨ 업스케일"), ("B (누르고 있기)", "편집 전과 비교"),
                 ("C → 드래그 → Enter", "자르기"), ("L / R", "왼쪽 · 오른쪽 회전"), ("H / V", "좌우 · 상하 반전"),
                 ("Ctrl+E / A", "이미지 보정 · 자동 보정"), ("Ctrl+R", "크기 변경"), ("Ctrl+Z / Ctrl+Y", "실행 취소 · 다시"),
@@ -3971,7 +4056,7 @@ class App:
         self.root.attributes("-fullscreen", self.fullscreen)
         if self.fullscreen:
             self.root.config(menu="")
-            for w in (self.toolbar, self.addr, self.status, self.strip_frame, self.tree_frame):
+            for w in (self.toolbar, self.addr, self.status, self.strip_frame, self.strip_handle, self.tree_frame):
                 w.pack_forget()
             self.canvas.configure(bg="black")
         else:
@@ -3983,13 +4068,17 @@ class App:
 
     def _relayout(self):
         """툴바 · 상태바 · 썸네일 띠 · 폴더 트리 · 캔버스를 순서대로 다시 배치"""
-        for w in (self.toolbar, self.addr, self.status, self.strip_frame, self.tree_frame, self.canvas):
+        for w in (self.toolbar, self.addr, self.status, self.strip_frame, self.strip_handle, self.tree_frame,
+                  self.canvas):
             w.pack_forget()
         self.toolbar.pack(side="top", fill="x")
         self.addr.pack(side="top", fill="x")
         self.status.pack(side="bottom", fill="x")
         if self.show_strip and not self.show_tree:  # 모아보기 중에는 썸네일 띠가 필요 없음
             self.strip_frame.pack(side="bottom", fill="x")
+        if not self.show_tree:
+            self.strip_handle.configure(text="▼  아래 목록 숨기기" if self.show_strip else "▲  아래 목록 보이기")
+            self.strip_handle.pack(side="bottom", fill="x")
         if self.show_tree:
             self.tree_frame.pack(side="left", fill="y")
         self.canvas.pack(side="top", fill="both", expand=True)
@@ -3997,10 +4086,13 @@ class App:
     def toggle_strip(self):
         if self.fullscreen:
             return
-        self.show_strip = not self.show_strip
+        self.show_strip = self.cfg["show_strip"] = not self.show_strip
         self._relayout()
         if self.show_strip:
+            self.root.update_idletasks()
             self._highlight_thumb()
+        if self.show_tree:  # 목록 화면에서는 눈에 보이는 변화가 없으니 알려 준다
+            self.flash(f"사진을 크게 볼 때 아래 목록을 {'보입니다' if self.show_strip else '숨깁니다'}")
 
     # ---------- 폴더 트리 ----------
     def _build_tree(self):
@@ -4221,13 +4313,78 @@ class App:
     _grid_cols = 1
 
     def _grid_metrics(self, cw):
-        sc = self.ui_scale
-        t = round(150 * sc)
-        cell_w, cell_h = t + round(18 * sc), t + round(40 * sc)
+        """(썸네일 크기, 칸 폭, 칸 높이, 위쪽 제목 높이, 한 줄 칸 수, 왼쪽 여백)"""
+        sc, mode = self.ui_scale, self.list_mode
         head = round(46 * sc)
+        if mode == "details":
+            return round(24 * sc), max(200, cw - 24), round(32 * sc), head + self._colhead_h(), 1, 8
+        if mode == "list":
+            t, cell_w, cell_h = round(20 * sc), round(270 * sc), round(28 * sc)
+        else:
+            t = round({"xlarge": 256, "large": 150, "medium": 96, "small": 56}[mode] * sc)
+            cell_w, cell_h = max(t + round(18 * sc), round(96 * sc)), t + round(40 * sc)
         cols = max(1, (cw - 16) // cell_w)
+        if mode == "list":
+            cell_w = max(cell_w, (cw - 24) // cols)
         x0 = max(8, (cw - cols * cell_w) // 2)
         return t, cell_w, cell_h, head, cols, x0
+
+    def _colhead_h(self):
+        """자세히 보기에서 위에 붙어 있는 열 제목 줄의 높이"""
+        return round(28 * self.ui_scale) if self.list_mode == "details" else 0
+
+    # 열: (이름, 제목, 폭, 처음 누르면 이 순서, 다시 누르면 이 순서)
+    _COLS = [("name", "이름", 0, "name", "name_desc"), ("date", "수정한 날짜", 135, "date_new", "date_old"),
+             ("type", "유형", 85, "type", None), ("dims", "사진 크기", 105, None, None),
+             ("size", "파일 크기", 85, "size", "size_small"), ("taken", "찍은 날짜", 135, "taken_new", "taken_old")]
+
+    def _details_cols(self, cell_w, x0):
+        """창이 좁으면 덜 중요한 열부터 뺀다 → [(열, x0, x1)]"""
+        sc, keep = self.ui_scale, list(self._COLS)
+        for drop in ("taken", "dims", "type", "date", "size"):
+            if cell_w - sum(round(c[2] * sc) for c in keep) >= round(220 * sc):
+                break
+            keep = [c for c in keep if c[0] != drop]
+        out, x = [], x0
+        for c in keep:
+            w = round(c[2] * sc) or cell_w - sum(round(k[2] * sc) for k in keep)
+            out.append((c, x, x + w))
+            x += w
+        return out
+
+    def _details_head_at(self, x, y):
+        if self.list_mode != "details" or not self._grid_cols_xy:
+            return None
+        y0 = max(0, round(46 * self.ui_scale) - self.grid_top)
+        if not y0 <= y <= y0 + self._colhead_h():
+            return None
+        return next((c for c, a, b in self._grid_cols_xy if a <= x < b), self._grid_cols_xy[0][0])
+
+    def _sort_by_col(self, col):
+        a, b = col[3], col[4]
+        if not a:
+            return self.flash("이 열로는 정렬할 수 없습니다")
+        mode = b if b and self.cfg.get("sort", "name") == a else a
+        self.sort_var.set(mode)
+        self.set_sort(mode)
+
+    def _elide(self, text, fnt, width, middle=False):
+        """폭에 맞게 줄인다 (이름은 끝의 번호 · 확장자가 보이게 가운데를 줄임)"""
+        f = self._fonts.get(fnt)
+        if f is None:
+            import tkinter.font as tkfont
+            f = self._fonts[fnt] = tkfont.Font(root=self.root, font=fnt)
+        if f.measure(text) <= width:
+            return text
+        lo, hi = 1, len(text)
+        cut = (lambda n: text[:(n + 1) // 2] + "…" + (text[-(n // 2):] if n // 2 else "")) if middle else (
+            lambda n: text[:n] + "…")
+        while lo < hi:
+            m = (lo + hi + 1) // 2
+            lo, hi = (m, hi) if f.measure(cut(m)) <= width else (lo, m - 1)
+        return cut(lo)
+
+    _fonts = {}
 
     def _grid_folder(self):
         """모아보기가 보여 주는 지금 폴더"""
@@ -4305,11 +4462,11 @@ class App:
         top = self.grid_top
         folder = self._grid_folder()
         name = os.path.basename(folder.rstrip("\\")) or folder
-        c.create_text(x0 + 4, head // 2 - top, anchor="w", fill=FG, font=("Malgun Gothic", 13, "bold"),
+        c.create_text(x0 + 4, (head - self._colhead_h()) // 2 - top, anchor="w", fill=FG, font=("Malgun Gothic", 13, "bold"),
                       text=f"📁 {name}" + (f"   🔍 '{self._filter}'" if self._filter else ""))
         counts = (f"폴더 {nsub}개  ·  " if nsub else "") + f"사진 {n}장" + (
             f"  ·  {len(self.sel)}장 선택" if self.sel else "")
-        c.create_text(cw - x0 - 4, head // 2 - top, anchor="e", fill=FG_DIM, font=("Malgun Gothic", 9),
+        c.create_text(cw - x0 - 4, (head - self._colhead_h()) // 2 - top, anchor="e", fill=FG_DIM, font=("Malgun Gothic", 9),
                       text=f"{counts}  ·  더블클릭 / Enter = 열기  ·  Backspace = 위 폴더")
         if not slots:
             c.create_text(cw // 2, ch // 2, fill=FG_DIM, font=("Malgun Gothic", 12),
@@ -4320,14 +4477,37 @@ class App:
         first = max(0, (top - head) // cell_h) * cols
         last = min(slots, ((top + ch - head) // cell_h + 1) * cols)
         self._grid_cells = []
-        self._grid_tk = {}
+        old_ph, self._grid_ph = self._grid_ph, {}
+        px = round((256 if self.list_mode == "xlarge" else 150) * self.ui_scale)
+        if px != self._gthumb_px:  # 큰 썸네일이 새로 필요하거나, 이제 필요 없으면 다시 만든다
+            self._gthumb_px = px
+            self._gthumb.clear()
+        rows_mode = self.list_mode in ("list", "details")
+        cols_xy = self._grid_cols_xy = self._details_cols(cell_w, x0) if self.list_mode == "details" else []
         want = []
         fnt = ("Malgun Gothic", 9)
+
+        def thumb(p):
+            im = self._gthumb.get(p)
+            if not im:
+                return im
+            hit = old_ph.get(p)
+            if hit is None or hit[0] is not im or hit[1] != t:
+                sm = im
+                if max(im.size) > t:
+                    sm = im.copy()
+                    sm.thumbnail((t, t), Image.BILINEAR)
+                hit = (im, t, ImageTk.PhotoImage(sm))
+            self._grid_ph[p] = hit
+            return hit[2]
         for j in range(first, last):
             r, k = divmod(j, cols)
             x = x0 + k * cell_w
             y = head + r * cell_h - top
             self._grid_cells.append((j, x, y, x + cell_w, y + cell_h))
+            if rows_mode:
+                self._draw_row(j, x, y, cell_w, cell_h, t, dirs, nd, thumb, want, cols_xy, fnt)
+                continue
             cx, cy = x + cell_w // 2, y + 8 + t // 2
             if j < nd:  # 하위 폴더 칸
                 sel = j == self.grid_dir_sel
@@ -4352,23 +4532,34 @@ class App:
                 elif i == self.index and self.grid_dir_sel is None:  # 선택은 아니지만 지금 위치 (탐색기의 점선 테두리)
                     c.create_rectangle(x + 2, y + 2, x + cell_w - 2, y + cell_h - 2,
                                        outline=ACCENT, width=1, dash=(3, 3))
-                im = self._gthumb.get(p)
+                im = thumb(p)
                 if im is None:
                     c.create_rectangle(cx - t // 2, cy - t // 2, cx + t // 2, cy + t // 2, fill=PANEL2, outline="")
                     want.append(p)
                 elif im is False:
                     c.create_text(cx, cy, text="✕", fill=FG_DIM, font=("Malgun Gothic", 14))
                 else:
-                    ph = ImageTk.PhotoImage(im)
-                    self._grid_tk[j] = ph
-                    c.create_image(cx, cy, image=ph)
+                    c.create_image(cx, cy, image=im)
                 if multi:  # 여러 장 선택 표시
                     c.create_oval(x + 8, y + 8, x + 28, y + 28, fill=ACCENT, outline="white", width=2)
                     c.create_text(x + 18, y + 18, text="✓", fill="white", font=("Segoe UI Symbol", 9, "bold"))
                 label = os.path.basename(p)
-            if len(label) > 22:
-                label = label[:10] + "…" + label[-10:]
-            c.create_text(cx, y + t + 22, text=label, fill=FG if sel else FG_DIM, font=fnt, width=cell_w - 8)
+            label = self._elide(label, fnt, round((cell_w - 12) * (1.7 if t > 60 * self.ui_scale else 1.45)), middle=True)
+            c.create_text(cx, y + t + 22, text=label, fill=FG if sel else FG_DIM, font=fnt, width=cell_w - 8,
+                          justify="center")
+        if cols_xy:  # 열 제목 줄은 스크롤해도 위에 붙어 있다
+            hy, hh = max(0, round(46 * self.ui_scale) - top), self._colhead_h()
+            c.create_rectangle(0, hy, cw, hy + hh, fill=PANEL, outline="")
+            c.create_line(0, hy + hh, cw, hy + hh, fill="#d8d0ee")
+            cur = self.cfg.get("sort", "name")
+            for col, a, b in cols_xy:
+                mark = "" if cur not in (col[3], col[4]) else (
+                    "  ▲" if cur in ("name", "type", "date_old", "taken_old", "size_small") else "  ▼")
+                right = col[0] == "size"
+                c.create_text(b - 12 if right else a + 8, hy + hh // 2, anchor="e" if right else "w",
+                              text=col[1] + mark, fill=ACCENT if mark else FG_DIM, font=("Malgun Gothic", 9, "bold"))
+                if col[0] != "name":
+                    c.create_line(a, hy + 6, a, hy + hh - 6, fill="#d8d0ee")
         # 스크롤 막대 (얇게)
         if total > ch:
             bh = max(30, ch * ch // total)
@@ -4378,21 +4569,109 @@ class App:
         lo = max(0, last - nd)
         ahead = [self.files[i] for i in range(lo, min(n, lo + cols * 3)) if self.files[i] not in self._gthumb]
         self._grid_want = want + ahead
-        if self._grid_want:
+        self._grid_want_dirs = [dirs[j] for j in range(first, min(last, nd)) if dirs[j] not in self._gmeta
+                                ] if cols_xy else []
+        if self._grid_want or self._grid_want_dirs:
             self._grid_event.set()
 
+    def _draw_row(self, j, x, y, w, h, t, dirs, nd, thumb, want, cols_xy, fnt):
+        """목록 · 자세히 보기의 한 줄"""
+        c, cy = self.canvas, y + h // 2
+        is_dir = j < nd
+        if is_dir:
+            p, sel, cur = dirs[j], j == self.grid_dir_sel, False
+        else:
+            p = self.files[j - nd]
+            here = j - nd == self.index and self.grid_dir_sel is None
+            sel = (p in self.sel or (here and not self.sel)) and self.grid_dir_sel is None
+            cur = here
+        if sel:
+            c.create_rectangle(x + 1, y + 1, x + w - 3, y + h - 1, fill=ACTIVE_BG, outline=ACCENT if cur else ACTIVE_BG)
+        elif cur:
+            c.create_rectangle(x + 1, y + 1, x + w - 3, y + h - 1, outline=ACCENT, dash=(3, 3))
+        ix = x + 8 + t // 2
+        up = is_dir and j == 0 and self._grid_has_up
+        if is_dir:
+            self._draw_folder_icon(c, ix, cy, t, sel)
+            name = "⬆ 위 폴더" if up else os.path.basename(dirs[j])
+        else:
+            name = os.path.basename(p)
+            im = thumb(p)
+            if im is None:
+                c.create_rectangle(ix - t // 2, cy - t // 2, ix + t // 2, cy + t // 2, fill=PANEL2, outline="")
+                want.append(p)
+            elif im is False:
+                c.create_text(ix, cy, text="✕", fill=FG_DIM, font=fnt)
+            else:
+                c.create_image(ix, cy, image=im)
+        tx = x + t + 18
+        nx1 = cols_xy[0][2] if cols_xy else x + w
+        c.create_text(tx, cy, anchor="w", text=self._elide(name, fnt, nx1 - tx - 12, middle=True), fill=FG, font=fnt)
+        if not cols_xy or up:
+            return
+        meta = self._gmeta.get(p) or {}
+
+        def when(v):
+            return time.strftime("%Y-%m-%d %H:%M", time.localtime(v)) if v else ""
+        ext = os.path.splitext(p)[1][1:].upper()
+        vals = {"date": when(meta.get("mtime")), "type": "파일 폴더" if is_dir else f"{ext} 파일",
+                "dims": "" if is_dir or not meta.get("dims") else "{} × {}".format(*meta["dims"]),
+                "size": "" if is_dir or "size" not in meta else self._size_text(meta["size"]),
+                "taken": "" if is_dir else meta.get("taken", "")}
+        for col, a, b in cols_xy[1:]:
+            right = col[0] == "size"
+            c.create_text(b - 12 if right else a + 8, cy, anchor="e" if right else "w", fill=FG_DIM if not sel else FG,
+                          font=fnt, text=self._elide(vals[col[0]], fnt, b - a - 14))
+
+    @staticmethod
+    def _size_text(n):
+        if n >= 1 << 30:
+            return f"{n / (1 << 30):.2f} GB"
+        if n >= 10 << 20:
+            return f"{n / (1 << 20):,.0f} MB"
+        if n >= 1 << 20:
+            return f"{n / (1 << 20):.1f} MB"
+        return f"{max(1, -(-n // 1024)) if n else 0} KB"
+
     def _grid_worker(self):
+        def stat(q):
+            try:
+                st = os.stat(q)
+                self._gmeta[q] = {"mtime": st.st_mtime, "size": st.st_size}
+            except OSError:
+                self._gmeta[q] = {}
         while True:
             self._grid_event.wait()
             self._grid_event.clear()
+            if len(self._gmeta) > 20000:
+                self._gmeta.clear()
             while True:
-                todo = [p for p in self._grid_want if p not in self._gthumb]
+                want = self._grid_want
+                news = [q for q in self._grid_want_dirs + want if q not in self._gmeta]
+                if news and self.list_mode == "details":  # 큰 사진을 여는 동안 날짜 · 크기부터 먼저 보여 준다
+                    for q in news:
+                        stat(q)
+                    self._grid_ready = True
+                todo = [p for p in want if p not in self._gthumb]
                 if not todo:
                     break
                 p = todo[0]
-                t = round(150 * getattr(self, "ui_scale", 1.0))
+                t = self._gthumb_px or round(150 * getattr(self, "ui_scale", 1.0))
+                stat(p)
+                meta = self._gmeta.get(p, {})
                 try:
                     with Image.open(p) as im:
+                        dims = im.size
+                        try:
+                            ex = im.getexif()
+                            if ex.get(0x0112) in (5, 6, 7, 8):  # 세로로 찍은 사진
+                                dims = dims[::-1]
+                            raw = str(ex.get_ifd(0x8769).get(0x9003) or "").strip("\x00 ")[:16]
+                            if len(raw) == 16 and raw[:4].isdigit() and raw[:4] != "0000":
+                                meta["taken"] = raw[:10].replace(":", "-") + raw[10:]
+                        except Exception:
+                            pass
+                        meta["dims"] = dims
                         im.draft("RGB", (t * 2, t * 2))
                         im = ImageOps.exif_transpose(im)
                         im.thumbnail((t, t), Image.BILINEAR)
@@ -4404,14 +4683,18 @@ class App:
                         im = im.convert("RGB")
                 except Exception:
                     im = False
+                if t != self._gthumb_px:  # 만드는 사이에 보기 방식이 바뀌었다
+                    continue
                 self._gthumb[p] = im
-                while len(self._gthumb) > 800:
+                while len(self._gthumb) > max(300 if self.list_mode == "xlarge" else 800, len(want) + 100):
                     self._gthumb.popitem(last=False)
                 self._grid_ready = True
 
     def _grid_hit(self, x, y):
         """모아보기에서 (x, y) 칸: ("dir", 폴더 번호) / ("img", 사진 번호) / None"""
         nd = len(self._grid_dirs[1])
+        if self._details_head_at(x, y):
+            return None
         for j, x0, y0, x1, y1 in self._grid_cells:
             if x0 <= x <= x1 and y0 <= y <= y1:
                 if j < nd:
@@ -4446,7 +4729,7 @@ class App:
                 self.grid_dir_sel = k
                 cw = max(1, self.canvas.winfo_width())
                 t, cell_w, cell_h, head, cols, x0 = self._grid_metrics(cw)
-                self.grid_top = max(0, head + (k // cols) * cell_h - 8)
+                self.grid_top = max(0, head + (k // cols) * cell_h - self._colhead_h() - 8)
                 self.render()
 
     def _grid_scroll(self, dy):
@@ -4460,8 +4743,8 @@ class App:
         cw, ch = max(1, self.canvas.winfo_width()), max(1, self.canvas.winfo_height())
         t, cell_w, cell_h, head, cols, x0 = self._grid_metrics(cw)
         y = head + ((i + len(self._grid_dirs[1])) // cols) * cell_h
-        if y < self.grid_top:
-            self.grid_top = max(0, y - 8)
+        if y - self._colhead_h() < self.grid_top:
+            self.grid_top = max(0, y - self._colhead_h() - 8)
         elif y + cell_h > self.grid_top + ch:
             self.grid_top = y + cell_h - ch + 8
 
