@@ -815,7 +815,8 @@ class App:
              ("rot_r", "오른쪽", "오른쪽으로 90° 회전  R", self.rotate_right, "img"),
              ("flip_h", "좌우", "좌우 뒤집기  H", self.flip_h, "img"),
              ("flip_v", "상하", "상하 뒤집기  V", self.flip_v, "img")],
-            [("crop", "자르기", "드래그로 영역 선택 → Enter  C", self.toggle_crop, "img"),
+            [("area", "영역 복사", "드래그로 영역을 지정해 복사 · 저장  S\n(사진에서 Ctrl+드래그 해도 됩니다)", self.toggle_area, "img"),
+             ("crop", "자르기", "드래그로 영역 선택 → Enter  C", self.toggle_crop, "img"),
              ("resize", "크기", "크기 변경  Ctrl+R", self.resize_dialog, "img"),
              ("adjust", "보정", "이미지 보정  Ctrl+E\n빛 · 색 · 디테일 · 추천 보정 · 흰색 맞추기   (A = 자동 보정)", self.adjust_dialog, "img"),
              ("effects", "효과", "흑백 · 세피아 · 선명하게 · 노이즈 제거 …", self.effects_menu, "img"),
@@ -855,7 +856,7 @@ class App:
     # 창이 좁아지면 덜 쓰는 버튼부터 '더보기'로 옮긴다 (아이콘과 이름은 항상 크게 유지)
     _HIDE_ORDER = ["actual", "zoom_out", "flip_v", "info", "folder", "compare", "save_as", "print",
                    "zoom_in", "redo", "flip_h", "fit", "slides", "fullscreen", "resize",
-                   "view2", "rot_l", "effects", "delete", "view4", "view1", "crop", "rot_r"]
+                   "view2", "rot_l", "effects", "delete", "view4", "view1", "crop", "rot_r", "area"]
 
     def _tb_need(self, hidden):
         total, first = 12, True
@@ -927,6 +928,7 @@ class App:
         for b in self.tool_buttons.values():
             b.set_enabled(st.get(b.need, True))
         self.tool_buttons["crop"].set_active(self.crop_mode and self.sel_purpose == "crop")
+        self.tool_buttons["area"].set_active(self.crop_mode and self.sel_purpose == "select")
         self.tool_buttons["decorate"].set_active(self.crop_mode and self.sel_purpose in ("mosaic", "blur"))
         self.tool_buttons["slides"].set_active(bool(self.slideshow_job))
         for n in (1, 2, 4):
@@ -1030,7 +1032,7 @@ class App:
         b("<F1>", lambda e: self.help_dialog())
         b("<Delete>", lambda e: self.delete_file())
         for k, fn in (("r", self.rotate_right), ("l", self.rotate_left), ("h", self.flip_h),
-                      ("v", self.flip_v), ("c", self.toggle_crop), ("u", self.upscale_dialog),
+                      ("v", self.flip_v), ("c", self.toggle_crop), ("s", self.toggle_area), ("u", self.upscale_dialog),
                       ("t", self.toggle_strip), ("i", self.info_dialog), ("f", self.toggle_tree)):
             b(k, lambda e, fn=fn: fn())
             b(k.upper(), lambda e, fn=fn: fn())
@@ -1611,7 +1613,8 @@ class App:
         if not self.crop_rect:
             what = {"crop": "자를 영역", "mosaic": "모자이크할 영역", "blur": "흐리게 할 영역",
                     "redeye": "빨간 눈 주변", "select": "복사 · 저장할 영역"}[self.sel_purpose]
-            c.create_text(cw // 2, 64, text=f"드래그해서 {what}을 선택하세요 · Enter 적용 · Esc 끝내기",
+            c.create_text(cw // 2, 64, text=f"드래그해서 {what}을 선택하세요 · "
+                          f"Enter {'복사' if self.sel_purpose == 'select' else '적용'} · Esc 끝내기",
                           fill=HILITE, font=("Malgun Gothic", 11, "bold"))
             return
         x0, y0, x1, y1 = self.crop_rect
@@ -1630,9 +1633,13 @@ class App:
             c.create_line(a + (d - a) * t, b, a + (d - a) * t, e, fill="#ffd36b", dash=(3, 4))
             c.create_line(a, b + (e - b) * t, d, b + (e - b) * t, fill="#ffd36b", dash=(3, 4))
         w, h = round(abs(x1 - x0)), round(abs(y1 - y0))
-        c.create_text(a + 6, b - 4 if b > 20 else b + 16, anchor="sw" if b > 20 else "nw",
+        tid = c.create_text(a + 6, b - 6 if b > 26 else b + 16, anchor="sw" if b > 26 else "nw",
                       text=(f"원본 {w} × {h}  ·  화면 {round(w * self.zoom)} × {round(h * self.zoom)}"
-                            if self.sel_purpose == "select" else f"{w} × {h}  (Enter 적용)"), fill=HILITE, font=("Malgun Gothic", 10, "bold"))
+                            if self.sel_purpose == "select" else f"{w} × {h}  (Enter 적용)"), fill="white", font=("Malgun Gothic", 10, "bold"))
+        bx = c.bbox(tid)  # 어두운 무늬 위에서도 글자가 읽히게 뒤에 바탕을 깐다
+        if bx:
+            c.create_rectangle(bx[0] - 6, bx[1] - 2, bx[2] + 6, bx[3] + 2, fill="#3b3454", outline="")
+            c.tag_raise(tid)
 
     # ---------- 마우스 ----------
     def _wheel(self, e):
@@ -1863,7 +1870,7 @@ class App:
         self._fill_decorate(dm)
         m.add_cascade(label="꾸미기", menu=dm, image=self.ic_menu["decorate"], compound="left")
         A(m, "자르기", self.toggle_crop, "C", "crop")
-        A(m, "영역 선택 → 복사 · 저장", lambda: (self._start_select(), self.render()), "Ctrl+드래그", "crop")
+        A(m, "드래그로 영역 지정 → 복사 · 저장", self.toggle_area, "S", "area")
         A(m, "전체 선택", self.select_area_all, "Ctrl+A", "crop")
         A(m, "크기 변경...", self.resize_dialog, "Ctrl+R", "resize")
         A(m, "왼쪽으로 회전", self.rotate_left, "L", "rot_l")
@@ -2330,6 +2337,8 @@ class App:
 
     def _fill_capture(self, m):
         A = self._add
+        A(m, "드래그로 영역 지정 → 복사 · 저장", self.toggle_area, "S", "area")
+        m.add_separator()
         A(m, "보이는 부분 복사 (원본 화질)", self.copy_visible, "Ctrl+Alt+C", "copy")
         A(m, "보이는 부분 저장 (원본 화질)...", self.save_visible, "Ctrl+Alt+S", "save_as")
         m.add_separator()
@@ -3095,6 +3104,19 @@ class App:
         self._selbar_built_for = None
         return True
 
+    def toggle_area(self):
+        """툴바 '영역 복사' · S 키: 드래그로 영역을 지정해 복사 · 저장 (다시 누르면 끝내기)"""
+        if self.img is None:
+            return
+        if self.crop_mode and self.sel_purpose == "select":
+            self._end_selection()
+        else:
+            if self.show_tree:  # 목록에서 눌렀으면 고른 사진을 크게 열고 시작
+                self.toggle_tree()
+            self._start_select()
+            self.render()
+        self._update_tool_states()
+
     def select_area_all(self):
         """사진 보기에서 Ctrl+A: 사진 전체를 영역으로 선택"""
         if self.img is None or self.show_tree:
@@ -3201,6 +3223,7 @@ class App:
             self._selbar.destroy()
             self._selbar = None
         self._selbar_built_for = key
+        self._update_tool_states()  # 자르기 · 영역 복사 단추 불빛
         if not want:
             return
         bar = tk.Frame(self.canvas, bg=PANEL, padx=8, pady=6, highlightthickness=1,
@@ -4025,6 +4048,7 @@ class App:
                 ("C → 드래그 → Enter", "자르기"), ("L / R", "왼쪽 · 오른쪽 회전"), ("H / V", "좌우 · 상하 반전"),
                 ("Ctrl+E / A", "이미지 보정 · 자동 보정"), ("Ctrl+R", "크기 변경"), ("Ctrl+Z / Ctrl+Y", "실행 취소 · 다시"),
                 ("Ctrl+C / X / V", "파일 복사 · 잘라내기 · 붙여넣기 (탐색기와 주고받기)"),
+                ("S → 드래그 → Ctrl+C", "영역을 지정해 복사 · 저장"),
                 ("Ctrl+Alt+C / S", "보이는 부분 복사 · 저장 (원본 화질)"),
                 ("Ctrl+Shift+Alt+C", "사진 전체를 원본 크기로 복사"),
                 ("Ctrl+Alt+P", "화면에 보이는 그대로 캡처해 복사"),

@@ -160,6 +160,15 @@ def _crop(p):
     p.line((2.5, 7), (17, 7), (17, 21.5))
 
 
+def _area(p):
+    """점선 네모(영역) + 오른쪽 아래 겹친 종이(복사)"""
+    for a in (3, 8.2, 13.4):
+        p.line((a, 3), (a + 2.2, 3))
+        p.line((3, a), (3, a + 2.2))
+    p.line((18.5, 3), (18.5, 5.5)); p.line((3, 18.5), (5.5, 18.5))
+    p.rect(9.5, 9.5, 21.5, 21.5, r=2, fill=True)
+
+
 def _resize(p):
     p.rect(3, 12, 12, 21, r=1.5)
     p.line((12, 12), (20.5, 3.5))
@@ -414,7 +423,7 @@ _DRAW = {
     "zoom_in": lambda p: _zoom(p, True), "zoom_out": lambda p: _zoom(p, False),
     "fit": _fit, "actual": _actual,
     "rot_r": _rot_r, "rot_l": _rot_l, "flip_h": _flip_h, "flip_v": _flip_h,
-    "crop": _crop, "resize": _resize, "adjust": _adjust, "effects": _effects,
+    "crop": _crop, "area": _area, "resize": _resize, "adjust": _adjust, "effects": _effects,
     "upscale": _upscale, "undo": _undo, "redo": _undo,
     "slides": _slides, "fullscreen": _fullscreen, "info": _info, "delete": _delete,
     "copy": _copy, "compare": _compare, "rename": _rename, "reveal": _reveal,
@@ -452,7 +461,7 @@ TILE_COLOR = {
     "view1": _SKY, "view2": _SKY, "view4": _SKY,
     "zoom_in": _PERI, "zoom_out": _PERI, "fit": _PERI, "actual": _PERI,
     "rot_l": _TEAL, "rot_r": _TEAL, "flip_h": _TEAL, "flip_v": _TEAL,
-    "crop": _PINK, "resize": _PINK, "adjust": _PINK, "effects": _PINK, "decorate": _PINK,
+    "crop": _PINK, "area": _PINK, "resize": _PINK, "adjust": _PINK, "effects": _PINK, "decorate": _PINK,
     "upscale": _GOLD,
     "undo": _LILAC, "redo": _LILAC, "compare": _LILAC,
     "slides": _SKY, "fullscreen": _SKY, "info": _SKY, "delete": _CORAL,
