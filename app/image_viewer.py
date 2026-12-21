@@ -45,8 +45,6 @@ try:
     import updater          # GitHub 에서 새 버전 받기
 except Exception:
     updater = None
-if getattr(sys, "frozen", False):  # 설치판(exe)은 파일을 바꿔 끼우는 방식의 업데이트를 쓰지 않는다
-    updater = None
 from collections import OrderedDict
 
 Image.MAX_IMAGE_PIXELS = None
@@ -3971,7 +3969,7 @@ class App:
         def work():
             res, err, mine = None, None, []
             try:
-                m = updater.check()
+                m = updater.check(retry=not silent)
                 if m:
                     mine = updater.local_edits(m) if hasattr(updater, "local_edits") else []
                     if mine:
@@ -4002,6 +4000,12 @@ class App:
             if silent:
                 return self.flash("GitHub 에 새 버전이 있습니다 — 이 PC에서 고친 파일이 있어 자동으로 바꾸지 않았어요 (도움말 → 업데이트 확인)", 6000)
             return self._update_conflict(manifest, mine)
+        if isinstance(err, updater.NeedInstaller):   # 자동으로는 한 번만 알린다 (그 버전은 막아 둠)
+            if messagebox.askyesno(APP_NAME, "새 버전이 있지만 이 설치판에서는 자동으로 바꿀 수 없습니다.\n"
+                                             "설치 파일을 새로 받아 설치해 주세요.\n\n다운로드 페이지를 열까요?"):
+                import webbrowser
+                webbrowser.open(updater.DOWNLOAD_PAGE)
+            return
         if err is not None:
             if not silent:
                 messagebox.showerror(APP_NAME, f"업데이트하지 못했습니다.\n{err}")
@@ -4024,7 +4028,9 @@ class App:
     def restart(self):
         if not self.confirm_discard():
             return
-        args = [sys.executable, os.path.join(APP_DIR, "image_viewer.py")]
+        args = [sys.executable]
+        if not getattr(sys, "frozen", False):
+            args.append(os.path.join(APP_DIR, "image_viewer.py"))
         if self.path and os.path.exists(self.path):
             args.append(self.path)
         self.dirty = False

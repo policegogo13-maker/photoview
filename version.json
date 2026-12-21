@@ -1,6 +1,6 @@
 {
- "version": 6,
- "notes": "툴바 '영역 복사' 단추 (S): 드래그로 영역을 지정해 원본 크기나 보이는 크기로 복사 · 저장",
+ "version": 7,
+ "notes": "설치 파일로 깐 포토뷰도 새 버전을 스스로 받아 업데이트합니다",
  "files": {
   "PhotoView.exe": "2806f11a7c372061f1ccc9269de99a82bae8b3c6c98f347ec5976d85b239432e",
   "alsee.py": "b910d49ec56910b8d801dba6c7599b260484a949aaa43b167d3155eab0f980c9",
@@ -10,14 +10,14 @@
   "extras.py": "fb06e030e23f08a072ed2aeae7d535e10e0ef456dc5e19cecfb7795e4c3c56b0",
   "fileclip.py": "cf3c5595a05060f0344a5ce4d47256b8489bd3139b60dd1c947804abf867bab7",
   "icons.py": "14b3b0a1b787bfeaa4a0cd64f514691470616d52ddba63fb3e6ad7a472946e12",
-  "image_viewer.py": "ff4fa19fe149a2509e9a2693a23c2950ab4f90d6d81884c252af74c9e3eddae5",
+  "image_viewer.py": "ae82b50ad3939f5fb80d592ca1398088057a2fc1d0065d635b214e6c47cad9fa",
   "launcher/PhotoView.cs": "c6eced20d7f5a28dc80e5c4721ed28283abf758de3e9e6a4f9e8eb4c55a45752",
   "photoview.ico": "bd1cba0de8f74e840705e2d3e93da31ce5b1ece9e17d6b7211942e26325bbfca",
   "print_dialog.py": "8a8646f48d0bcfaac776481ddc715a734466bfb9ea846c11fad8452df978a978",
   "print_helper.py": "6dbf5df63f562baeb8c3f1ada59e62800317765ea779fbaf8ef6200a3ff0b0cf",
   "setup_tasks.py": "138a5e88a4a3ad4b044d067f4f6fc3cc46b8f86f6169f3cbe0af827c83ac3a6d",
   "sidebuttons.py": "400f7f8fcde4e4e04252850cf793a94e65efa15f0599daa308ff09266c9785cc",
-  "updater.py": "419a2564d1bb1795b74407e3bd1d54ec05e0d3f20b5de2a2308ff8ab2f721b37",
+  "updater.py": "aa8fbc66d9495481306894df9edf975f479c7d771e4575e412ff252ebcd855c9",
   "upscale.py": "42be7d11ab77370afa579b904e655f0fabb5370b8d3cbfa785575b5de01fa38c",
   "winassoc.py": "28a33f208b819e9f90c711f89fdfe4e6aced918a8ed73943fb3205b4b486c752"
  }
