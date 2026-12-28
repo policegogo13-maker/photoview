@@ -1,6 +1,6 @@
 {
- "version": 7,
- "notes": "설치 파일로 깐 포토뷰도 새 버전을 스스로 받아 업데이트합니다",
+ "version": 8,
+ "notes": "꾸미기 메뉴를 파스텔 색으로 산뜻하게 바꾸고, 꾸미기에 '색 반전'을 넣었습니다",
  "files": {
   "PhotoView.exe": "2806f11a7c372061f1ccc9269de99a82bae8b3c6c98f347ec5976d85b239432e",
   "alsee.py": "b910d49ec56910b8d801dba6c7599b260484a949aaa43b167d3155eab0f980c9",
@@ -9,8 +9,8 @@
   "dragout.py": "ad5cd908772ebfbf00725688e845ba0d10e0b8fb772e5f17eb886983c40d3ba6",
   "extras.py": "fb06e030e23f08a072ed2aeae7d535e10e0ef456dc5e19cecfb7795e4c3c56b0",
   "fileclip.py": "cf3c5595a05060f0344a5ce4d47256b8489bd3139b60dd1c947804abf867bab7",
-  "icons.py": "14b3b0a1b787bfeaa4a0cd64f514691470616d52ddba63fb3e6ad7a472946e12",
-  "image_viewer.py": "ae82b50ad3939f5fb80d592ca1398088057a2fc1d0065d635b214e6c47cad9fa",
+  "icons.py": "4fb77477b47b6afa3ca1b817520fa24315632084db382202470fcaf1e6a42f01",
+  "image_viewer.py": "cfd1d8d8916268c45742b768c4342f1bc699bbe8fa30dddc9d5a78a7c998cf1b",
   "launcher/PhotoView.cs": "c6eced20d7f5a28dc80e5c4721ed28283abf758de3e9e6a4f9e8eb4c55a45752",
   "photoview.ico": "bd1cba0de8f74e840705e2d3e93da31ce5b1ece9e17d6b7211942e26325bbfca",
   "print_dialog.py": "8a8646f48d0bcfaac776481ddc715a734466bfb9ea846c11fad8452df978a978",

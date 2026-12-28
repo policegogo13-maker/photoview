@@ -478,10 +478,10 @@ def _mix(a, b, t):
     return tuple(round(a[i] + (b[i] - a[i]) * t) for i in range(3))
 
 
-def tile(name, size=36, disabled=False):
+def tile(name, size=36, disabled=False, color=None):
     """둥근 사탕 같은 색 타일 위에 흰색 그림. 기능별로 색이 달라 한눈에 구분된다."""
     S = size * SS
-    base = _hex("#d9d4e4" if disabled else TILE_COLOR.get(name, _GRAY))
+    base = _hex("#d9d4e4" if disabled else color or TILE_COLOR.get(name, _GRAY))
     top = _mix(base, (255, 255, 255), 0.28)
     bot = _mix(base, (0, 0, 0), 0.06)
     im = Image.new("RGBA", (S, S), (0, 0, 0, 0))

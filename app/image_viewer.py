@@ -589,6 +589,11 @@ class App:
             # 메뉴는 Windows 기본(밝은) 배경이라 어두운 색으로
             self.ic_menu[n] = ImageTk.PhotoImage(
                 icons.render(n, mn, "#c48a00" if n == "upscale" else "#3b3e46", width=1.9))
+        # 꾸미기 메뉴: 항목마다 다른 파스텔 타일
+        self.ic_deco = {n: ImageTk.PhotoImage(ImageOps.expand(icons.tile(n, round(24 * sc), color=c), round(4 * sc), (0, 0, 0, 0)))
+                        for n, c in (
+            ("text", "#8fb8ff"), ("mosaic", "#b7a0ff"), ("effects", "#7fd6e0"), ("bw", "#ff9fc4"),
+            ("frame", "#ffbe8a"), ("level", "#83dcb6"), ("decorate", "#ffa9b8"), ("rename", "#f7cf6b"))}
         self.ic_menu["_blank"] = ImageTk.PhotoImage(Image.new("RGBA", (mn, mn), (0, 0, 0, 0)))
 
     def _filters(self):
@@ -600,7 +605,7 @@ class App:
             None,
             ("흑백", "bw", lambda: E(lambda im: on_rgb(im, lambda x: ImageOps.grayscale(x).convert("RGB")), "흑백")),
             ("세피아", None, lambda: E(lambda im: on_rgb(im, sepia), "세피아")),
-            ("색 반전", None, lambda: E(lambda im: on_rgb(im, ImageOps.invert), "색 반전")),
+            ("색 반전", "bw", self.invert_colors),
             None,
             ("선명하게", "effects", lambda: E(lambda im: on_rgb(im, lambda x: x.filter(ImageFilter.UnsharpMask(2, 80, 2))), "선명하게")),
             ("흐리게", None, lambda: E(lambda im: on_rgb(im, lambda x: x.filter(ImageFilter.GaussianBlur(2))), "흐리게")),
@@ -608,6 +613,9 @@ class App:
             None,
         ] + [None if it is None else (it[0], None, (lambda lab=it[0], fn=it[1]: E(lambda im: on_rgb(im, fn), lab)))
              for it in alsee.FILTERS]
+
+    def invert_colors(self):
+        self.apply_edit(lambda im: on_rgb(im, ImageOps.invert), "색 반전")
 
     def _add(self, m, label, cmd, accel=None, icon=None):
         kw = dict(label=label, command=cmd, image=self.ic_menu[icon or "_blank"], compound="left")
@@ -1165,15 +1173,20 @@ class App:
         m.tk_popup(b.winfo_rootx(), b.winfo_rooty() + b.winfo_height())
 
     def _fill_decorate(self, m):
-        A = self._add
+        m.configure(bg="#fbf8ff", fg=FG, activebackground=ACTIVE_BG, activeforeground="#6a4fd0",
+                    disabledforeground=FG_DIM, bd=0, activeborderwidth=0, relief="flat", font=("Malgun Gothic", 10))
+
+        def A(m, label, cmd, accel, icon):
+            m.add_command(label="  " + label, command=cmd, accelerator=accel or "", image=self.ic_deco[icon],
+                          compound="left")
         A(m, "글자 넣기...", lambda: extras.text_dialog(self), "Ctrl+T", "text")
         A(m, "모자이크 (영역 가리기)", self.mosaic_mode, "M", "mosaic")
         A(m, "흐리게 (영역)", self.blur_mode, None, "effects")
+        A(m, "색 반전", self.invert_colors, None, "bw")
         A(m, "테두리 · 액자...", lambda: extras.frame_dialog(self), None, "frame")
         A(m, "수평 맞추기 · 자유 회전...", lambda: extras.straighten_dialog(self), None, "level")
-        m.add_separator()
         A(m, "그리기 · 도형 · 스티커 · 말풍선...", lambda: alsee.draw_dialog(self), "D", "decorate")
-        A(m, "워터마크 · 서명...", lambda: alsee.watermark_dialog(self), None, "text")
+        A(m, "워터마크 · 서명...", lambda: alsee.watermark_dialog(self), None, "rename")
 
     def open_path(self, p):
         if not self.confirm_discard():
@@ -4070,7 +4083,7 @@ class App:
                 ("Shift+Delete", "영구 삭제"), ("Alt+Enter", "Windows 속성"),
                 ("Ctrl+Shift+C / N", "경로 복사 · 새 폴더"), ("Ctrl+S / Ctrl+Shift+S", "저장 · 다른 이름 저장"),
                 ("Ctrl+P", "인쇄"), ("Ctrl+T", "글자 넣기"), ("M → 드래그 → Enter", "모자이크 (여러 곳 연속 가능)"),
-                ("꾸미기 메뉴", "테두리·액자 · 수평 맞추기 · 흐리게"),
+                ("꾸미기 메뉴", "테두리·액자 · 수평 맞추기 · 흐리게 · 색 반전"),
                 ("파일 메뉴", "일괄 변환 · 바탕화면 배경 · 다른 앱으로 열기"),
                 ("F2 / Delete / I", "이름 바꾸기 · 휴지통 · 정보")]
         for i, (k, v) in enumerate(keys):
